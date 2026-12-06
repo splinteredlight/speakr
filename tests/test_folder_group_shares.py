@@ -8,11 +8,10 @@ import io
 import os
 import sys
 import uuid
+from functools import partial
 from unittest.mock import patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -24,14 +23,9 @@ from src.models.upload_join import UploadJoinPart
 from src.services import upload_join as uj
 
 from tests.test_upload_join import _upload_mocks
+from tests.support import LoginClient as _Client, login_client
 
 app.config["WTF_CSRF_ENABLED"] = False
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
 
 
 def _user(made):
@@ -43,17 +37,14 @@ def _user(made):
     return u
 
 
-def _client(user):
-    c = _Client(app, app.response_class)
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    return c
+_client = partial(login_client, app, client_class=_Client)
 
 
 @pytest.fixture
 def team(monkeypatch, tmp_path):
     monkeypatch.setattr(folders_module, "ENABLE_INTERNAL_SHARING", True)
+    # Every move reads src.app's setting (src/services/folder_assign.py)
+    monkeypatch.setattr(sys.modules["src.app"], "ENABLE_INTERNAL_SHARING", True)
     with app.app_context():
         SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
         made = {"users": []}

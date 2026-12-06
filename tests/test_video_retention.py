@@ -44,8 +44,10 @@ class TestVideoRetentionConfig(unittest.TestCase):
 
     def test_exposed_in_api_config(self):
         """VIDEO_RETENTION is exposed in the /api/config response."""
+        from src.utils import system_settings
+        self.assertTrue(system_settings.setting('video_retention').exposed)
         content = self._read_file('src/api/system.py')
-        self.assertIn("'video_retention': _self.VIDEO_RETENTION", content)
+        self.assertIn("**system_settings.exposed_values()", content)
 
     def test_default_is_false(self):
         """All VIDEO_RETENTION reads default to 'false'."""
@@ -272,23 +274,31 @@ class TestSendFileConditional(unittest.TestCase):
         with open(os.path.join(PROJECT_ROOT, rel_path), 'r') as f:
             return f.read()
 
-    def test_recordings_streaming_has_conditional(self):
-        """Streaming send_file in recordings.py has conditional=True."""
-        content = self._read_file('src/api/recordings.py')
-        self.assertIn('send_file(delivery.local_path, mimetype=serve_mime, conditional=True)', content)
+    # The audio routes serve a local file through recording_media_response
+    # (src/utils/mime.py), shared by the web, public share and API v1 routes
+    # since #720.
 
-    def test_recordings_download_has_conditional(self):
-        """Download send_file in recordings.py has conditional=True."""
-        content = self._read_file('src/api/recordings.py')
-        self.assertIn('as_attachment=True,', content)
-        self.assertIn('download_name=download_name,', content)
-        self.assertIn('mimetype=serve_mime,', content)
-        self.assertIn('conditional=True,', content)
+    def test_media_helper_has_conditional(self):
+        """The shared send_file call has conditional=True for streaming and downloads."""
+        content = self._read_file('src/utils/mime.py')
+        self.assertIn('response = send_file(path, mimetype=mimetype, as_attachment=download,', content)
+        self.assertIn('download_name=download_name, conditional=True)', content)
 
-    def test_shares_has_conditional(self):
-        """send_file in shares.py has conditional=True."""
+    def test_recordings_streaming_and_download_use_the_helper(self):
+        """recordings.py serves streaming and downloads through the shared helper."""
+        content = self._read_file('src/api/recordings.py')
+        self.assertIn('return recording_media_response(recording, delivery.local_path, serve_mime,', content)
+        self.assertIn('download=download, download_name=download_name)', content)
+
+    def test_shares_uses_the_helper(self):
+        """shares.py serves through the shared helper."""
         content = self._read_file('src/api/shares.py')
-        self.assertIn('send_file(delivery.local_path, mimetype=serve_mime, conditional=True)', content)
+        self.assertIn('return recording_media_response(recording, delivery.local_path, serve_mime)', content)
+
+    def test_api_v1_uses_the_helper(self):
+        """api_v1.py serves through the shared helper."""
+        content = self._read_file('src/api/api_v1.py')
+        self.assertIn('return recording_media_response(recording, delivery.local_path, serve_mime,', content)
 
 
 class TestFrontendTemplates(unittest.TestCase):
@@ -314,8 +324,16 @@ class TestFrontendTemplates(unittest.TestCase):
         for tmpl in self.TEMPLATE_FILES:
             content = self._read_template(tmpl)
             self.assertIn("<component :is=", content, f"Missing dynamic component in {tmpl}")
-            self.assertIn("startsWith('video/')", content, f"Missing video/ check in {tmpl}")
+            self.assertIn("isVideoRecording(", content, f"Missing video/ check in {tmpl}")
             self.assertIn("</component>", content, f"Missing </component> in {tmpl}")
+
+    def test_the_video_rule_has_one_owner(self):
+        """The templates ask isVideoRecording (static/js/modules/utils/recording-rules.js)."""
+        rules = self._read_template('static/js/modules/utils/recording-rules.js')
+        self.assertIn("export const isVideoRecording", rules)
+        self.assertIn("startsWith('video/')", rules)
+        share_app = self._read_template('static/js/share-page.js')
+        self.assertRegex(share_app, r"return \{[^}]*\bisVideoRecording\b")
 
     def test_no_bare_audio_elements_in_main_players(self):
         """Main player templates should not have bare <audio elements (replaced by component)."""

@@ -22,8 +22,8 @@ The sweet spot depends on your use case. For typical meetings under an hour, 50,
 
 Two separate caps apply depending on file type:
 
-- **`max_file_size_mb`** (default 300 MB) — applies to audio uploads. Protects storage from runaway audio.
-- **`max_audio_only_video_size_mb`** (default 4 × `max_file_size_mb`, ≈ 1200 MB) — applies to **any** video file regardless of whether the video stream will be kept. Video files are typically much larger than the audio they contain, so they get their own (larger) ceiling.
+- **`max_file_size_mb`** (default 250 MB) — applies to audio uploads. Protects storage from runaway audio.
+- **`max_audio_only_video_size_mb`** (default 4 × `max_file_size_mb`, ≈ 1000 MB) — applies to **any** video file regardless of whether the video stream will be kept. Video files are typically much larger than the audio they contain, so they get their own (larger) ceiling.
 
 When chunking is enabled (`ENABLE_CHUNKING=true`, the default), the upload route lets files through above these caps and chunks them on the server for the ASR call. An upload larger than the higher of the two caps is refused in either case. When chunking is off, the caps are enforced strictly. Files whose **extracted audio** still exceeds `max_file_size_mb` are rejected with a clear error when chunking is off; with chunking on, the chunking pipeline handles them.
 
@@ -310,6 +310,7 @@ The settings below can be set on this page or in `.env`. Until an admin saves a 
 | `allow_registration` | `ALLOW_REGISTRATION` |
 | `api_query_tokens_enabled` | `API_QUERY_TOKENS_ENABLED` |
 | `asr_async_jobs` | `ASR_ASYNC_JOBS` |
+| `asr_timeout_seconds` | `ASR_TIMEOUT` |
 | `audit_log_enabled` | `AUDIT_LOG_ENABLED` |
 | `audit_log_record_views` | `AUDIT_LOG_RECORD_VIEWS` |
 | `audit_log_retention_days` | `AUDIT_LOG_RETENTION_DAYS` |
@@ -337,6 +338,7 @@ The settings below can be set on this page or in `.env`. Until an admin saves a 
 | `help_center_url` | `HELP_CENTER_URL` |
 | `incognito_mode_default` | `INCOGNITO_MODE_DEFAULT` |
 | `incognito_temp_max_age_hours` | `INCOGNITO_TEMP_MAX_AGE_HOURS` |
+| `job_failed_retention_hours` | `JOB_FAILED_RETENTION_HOURS` |
 | `llm_connect_timeout` | `LLM_CONNECT_TIMEOUT` |
 | `llm_max_retries` | `LLM_MAX_RETRIES` |
 | `llm_request_timeout` | `LLM_REQUEST_TIMEOUT` |
@@ -353,6 +355,7 @@ The settings below can be set on this page or in `.env`. Until an admin saves a 
 | `sso_api_client_scopes` | `SSO_API_CLIENT_SCOPES` |
 | `sso_api_exchange_clients` | `SSO_API_EXCHANGE_CLIENTS` |
 | `sso_api_scopes` | `SSO_API_SCOPES` |
+| `sso_api_subject_claim` | `SSO_API_SUBJECT_CLAIM` |
 | `sso_api_tokens_enabled` | `SSO_API_TOKENS_ENABLED` |
 | `text_model_cache_breakpoints` | `TEXT_MODEL_CACHE_BREAKPOINTS` |
 | `user_search_scope` | `USER_SEARCH_SCOPE` |
@@ -361,6 +364,8 @@ The settings below can be set on this page or in `.env`. Until an admin saves a 
 | `video_retention` | `VIDEO_RETENTION` |
 | `webhook_delivery_retention_days` | `WEBHOOK_DELIVERY_RETENTION_DAYS` |
 | `webhook_omit_titles` | `WEBHOOK_OMIT_TITLES` |
+
+A switch reads `true`, `1` or `yes` in any case as on, in `.env` and on this page alike. Any other value is off, an empty one included: `ALLOW_REGISTRATION=` keeps registration closed. A variable that is not in `.env` at all gives the built-in default.
 
 ## Environment Variable Configuration
 
@@ -398,9 +403,9 @@ Beyond the UI-configurable settings above, several environment variables in your
 
 **ENABLE_AUTO_DELETION**: Enables the automated retention system. When `true`, recordings older than the retention period are automatically processed for deletion. Default: `false`.
 
-**DEFAULT_RETENTION_DAYS**: Global retention period in days for recordings without tag-specific retention. Set to `0` to disable auto-deletion. Tag-level retention policies can override this default. Default: `0` (disabled).
+**GLOBAL_RETENTION_DAYS**: Global retention period in days for recordings without tag-specific retention. Set to `0` to disable auto-deletion. Tag-level retention policies can override this default. Default: `0` (disabled).
 
-**DELETION_MODE**: Controls what gets deleted: `audio_only` removes audio files but preserves transcriptions and metadata, while `full_recording` removes everything. Audio-only mode maintains searchable records while saving storage space. Default: `audio_only`.
+**DELETION_MODE**: Controls what gets deleted. The default, `full_recording`, removes everything. `audio_only` removes audio files but preserves transcriptions and metadata, so a searchable record remains while storage space is saved.
 
 For detailed retention configuration, see the [Retention & Auto-Deletion](retention.md) guide.
 
@@ -425,6 +430,10 @@ Speakr uses separate job queues for transcription and summarization to prevent s
 **TRANSCRIPT_UNICODE_REWRITE_DELAY_SECONDS**: Seconds after startup before that rewrite starts. Default: `30`.
 
 In each queue, users take turns: every user with a waiting job gets one job started before anyone gets a second, whatever order the files were uploaded in.
+
+**job_failed_retention_hours** (`JOB_FAILED_RETENTION_HOURS`): Hours a failed job is kept for the [Jobs](jobs.md) tab after it ended. Default: `168` (seven days). Completed jobs are kept for seven days. With `0`, failed jobs are kept until they are cleared. The cleanup is run once a day. The value can be changed on the settings page while Speakr runs.
+
+The queues, their workers and every waiting, running or failed job can be watched on the [Jobs](jobs.md) tab of the admin page.
 
 Jobs are persisted to the database and survive application restarts. If Speakr restarts while jobs are processing, they automatically resume from where they left off.
 
@@ -502,7 +511,7 @@ USERS_CAN_DELETE=false  # Only admins can delete
 
 # Retention policy
 ENABLE_AUTO_DELETION=true
-DEFAULT_RETENTION_DAYS=90
+GLOBAL_RETENTION_DAYS=90
 DELETION_MODE=audio_only
 
 # Audio compression (enabled by default)

@@ -32,18 +32,15 @@ PASSWORD_RESET_EXPIRY = 1 * 60 * 60  # 1 hour in seconds
 
 
 
-def _sys_setting_bool(key, env, default):
-    try:
-        from src.models import SystemSetting
-        return bool(SystemSetting.get_setting(key, os.environ.get(env, str(default).lower()).lower() == 'true'))
-    except Exception:
-        return os.environ.get(env, str(default).lower()).lower() == 'true'
+def _sys_setting_bool(key):
+    from src.utils import system_settings
+    return bool(system_settings.get(key))
 
 def get_email_config():
     """Get email configuration from environment variables."""
     return {
-        'enabled': _sys_setting_bool('enable_email_verification', 'ENABLE_EMAIL_VERIFICATION', False),
-        'required': _sys_setting_bool('require_email_verification', 'REQUIRE_EMAIL_VERIFICATION', False),
+        'enabled': _sys_setting_bool('enable_email_verification'),
+        'required': _sys_setting_bool('require_email_verification'),
         'smtp_host': os.environ.get('SMTP_HOST', ''),
         'smtp_port': int(os.environ.get('SMTP_PORT', '587')),
         'smtp_username': os.environ.get('SMTP_USERNAME', ''),
@@ -364,6 +361,10 @@ def send_verification_email(user) -> bool:
         logger.warning("Cannot send verification email: SMTP not configured")
         return False
 
+    if not get_app_base_url():
+        logger.error("Verification email not sent: APP_BASE_URL is not set (#743)")
+        return False
+
     # Generate token and store its hash (#693)
     from src.utils.token_auth import hash_token
     token = generate_verification_token(user.id)
@@ -434,6 +435,10 @@ def send_password_reset_email(user) -> bool:
 
     if not is_smtp_configured():
         logger.warning("Cannot send password reset email: SMTP not configured")
+        return False
+
+    if not get_app_base_url():
+        logger.error("Password reset email not sent: APP_BASE_URL is not set (#743)")
         return False
 
     # Generate token and store its hash (#693)
@@ -579,27 +584,43 @@ def get_app_base_url() -> Optional[str]:
     return base.rstrip('/') or None
 
 
-_warned_host_links = False
+# The admin notice for account mail that cannot be sent (#743)
+KIND_APP_BASE_URL_MISSING = 'email.app_base_url_missing'
 
 
 def _account_link(endpoint: str, **values) -> str:
-    """Absolute link for verification and password-reset mail (#436).
+    """Absolute link for verification and password-reset mail (#436, #743).
 
-    Built from APP_BASE_URL when it is set. Otherwise the host comes from the
-    request, including X-Forwarded-Host, which the person asking for a reset
-    link can choose; a warning is logged once so that the variable gets set.
+    Built from APP_BASE_URL only. The request's host is never used: it
+    includes X-Forwarded-Host, which the person asking for a reset link can
+    choose. The senders send nothing when APP_BASE_URL is not set.
     """
-    global _warned_host_links
     base = get_app_base_url()
-    if base:
-        return base + url_for(endpoint, **values)
-    if not _warned_host_links:
-        _warned_host_links = True
-        logger.warning(
-            "APP_BASE_URL is not set, so links in verification and password-reset "
-            "email are built from the request's host header. Set APP_BASE_URL to "
-            "the address users reach Speakr on.")
-    return url_for(endpoint, _external=True, **values)
+    if not base:
+        raise RuntimeError('APP_BASE_URL is not set')
+    return base + url_for(endpoint, **values)
+
+
+def check_account_mail_base_url():
+    """At startup: tell the admins when SMTP is set up but APP_BASE_URL is not
+    (#743). Password-reset and verification mail is then not sent. The error
+    goes to the log and, as a notice, to every admin; it is resolved on the
+    first start with APP_BASE_URL set. Needs an app context."""
+    from src.services.notifications import notify, resolve
+    if not is_smtp_configured() or get_app_base_url():
+        resolve(KIND_APP_BASE_URL_MISSING)
+        return False
+    required = is_email_verification_required()
+    logger.error(
+        "APP_BASE_URL is not set, so password-reset and email-verification mail is not sent. "
+        "Set APP_BASE_URL to the address users reach Speakr on, e.g. https://speakr.example.com."
+        + (" Email verification is required for sign-in, so new accounts cannot be verified "
+           "and cannot sign in until it is set." if required else ""))
+    notify(KIND_APP_BASE_URL_MISSING,
+           'notifications.appBaseUrlMissingVerificationRequired' if required
+           else 'notifications.appBaseUrlMissing',
+           admins=True, level='error')
+    return True
 
 
 def _recording_url(recording_id: int) -> Optional[str]:

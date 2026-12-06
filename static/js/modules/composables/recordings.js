@@ -8,6 +8,7 @@ import { matchTagsByLabelName } from '../utils/label-links.js';
 import { confirmDialog } from '../utils/dialogs.js';
 import { realSpeakers } from '../utils/speaker-labels.js';
 import { isValidDateInput } from '../utils/date-filter.js';
+import { isInProgressStatus } from '../utils/recording-status.js';
 
 // Guarded: the module can run before i18n.js has loaded.
 const t = (key, params) => (window.i18n ? window.i18n.t(key, params) : key);
@@ -225,7 +226,9 @@ export function useRecordings(state, utils, reprocessComposable) {
     };
 
     let selectionCount = 0;
-    const selectRecording = async (recording) => {
+    // `hydrated`: the caller has just fetched the full record from
+    // /api/recordings/<id>, so it is used as is and not fetched again (#724).
+    const selectRecording = async (recording, { hydrated = false } = {}) => {
         if (hasUnsavedRecording()) {
             if (!(await confirmDialog({ message: t('confirms.discardUnsavedRecording'), confirmLabel: t('common.discard'), danger: true }))) {
                 return;
@@ -276,9 +279,14 @@ export function useRecordings(state, utils, reprocessComposable) {
             localStorage.setItem('lastSelectedRecordingId', recording.id);
 
             try {
-                const response = await fetch(`/api/recordings/${recording.id}`);
-                if (response.ok) {
-                    const fullRecording = await response.json();
+                let fullRecording = null;
+                if (hydrated) {
+                    fullRecording = recording;
+                } else {
+                    const response = await fetch(`/api/recordings/${recording.id}`);
+                    if (response.ok) fullRecording = await response.json();
+                }
+                if (fullRecording) {
                     if (selection !== selectionCount) return;
                     selectedRecording.value = fullRecording;
 
@@ -287,8 +295,8 @@ export function useRecordings(state, utils, reprocessComposable) {
                         recordings.value[index] = fullRecording;
                     }
 
-                    // Auto-start polling if recording is still processing or summarizing
-                    if (['PROCESSING', 'SUMMARIZING'].includes(fullRecording.status)) {
+                    // Auto-start polling while work on the recording runs or waits
+                    if (isInProgressStatus(fullRecording.status)) {
                         console.log(`[AUTO-POLL] Recording ${fullRecording.id} is in ${fullRecording.status} state, starting auto-polling`);
                         if (reprocessComposable && reprocessComposable.startReprocessingPoll) {
                             reprocessComposable.startReprocessingPoll(fullRecording.id);
@@ -345,7 +353,7 @@ export function useRecordings(state, utils, reprocessComposable) {
         try {
             const resp = await fetch(`/api/recordings/${id}`);
             if (resp.ok) {
-                await selectRecording(await resp.json());
+                await selectRecording(await resp.json(), { hydrated: true });
                 return true;
             }
         } catch (_) { /* unknown / inaccessible id — stay on the list */ }
@@ -445,17 +453,6 @@ export function useRecordings(state, utils, reprocessComposable) {
             console.error('Toggle Archive Error:', error);
             setGlobalError(error.message);
         }
-    };
-
-    const getRecordingTags = (recording) => {
-        if (!recording || !recording.tags) return [];
-        return recording.tags || [];
-    };
-
-    const getAvailableTagsForRecording = (recording) => {
-        if (!recording || !availableTags.value) return [];
-        const recordingTagIds = getRecordingTags(recording).map(tag => tag.id);
-        return availableTags.value.filter(tag => !recordingTagIds.includes(tag.id));
     };
 
     const filterByTag = (tag) => {
@@ -566,8 +563,6 @@ export function useRecordings(state, utils, reprocessComposable) {
         toggleInbox,
         toggleHighlight,
         toggleArchive,
-        getRecordingTags,
-        getAvailableTagsForRecording,
         filterByTag,
         filterByLabelName,
         buildSearchQuery,

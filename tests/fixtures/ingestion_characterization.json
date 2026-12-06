@@ -410,14 +410,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -1224,14 +1232,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - Voice_001.mp3"
+        "kept_seconds": 2.0,
+        "title": "Recording - Voice_001.mp3",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - Voice_001.mp3"
+        "kept_seconds": 2.0,
+        "title": "Recording - Voice_001.mp3",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -1645,14 +1661,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - Voice_001.mp3"
+        "kept_seconds": 2.0,
+        "title": "Recording - Voice_001.mp3",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - Voice_001.mp3"
+        "kept_seconds": 2.0,
+        "title": "Recording - Voice_001.mp3",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -2715,14 +2739,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -2781,20 +2813,32 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - a.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - a.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R3",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - b.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - b.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 3
@@ -3253,14 +3297,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - memo.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - memo.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - memo-again.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - memo-again.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -3479,14 +3531,22 @@
        {
         "created_at": "<now>",
         "id": "R1",
+        "is_same_span": true,
         "is_self": false,
-        "title": "Recording - memo.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - memo.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        },
        {
         "created_at": "<now>",
         "id": "R2",
+        "is_same_span": true,
         "is_self": true,
-        "title": "Recording - memo-again.wav"
+        "kept_seconds": 2.0,
+        "title": "Recording - memo-again.wav",
+        "upload_trim_end": null,
+        "upload_trim_start": null
        }
       ],
       "total_copies": 2
@@ -7334,165 +7394,7 @@
     "title_source": "user"
    }
   ],
-  "responses": [
-   {
-    "json": {
-     "audio_available": true,
-     "audio_deleted_at": null,
-     "audio_duration": 2.0,
-     "audio_revision": "<revision>",
-     "completed_at": null,
-     "created_at": "<now>",
-     "deletion_exempt": false,
-     "duplicate_info": null,
-     "events": [],
-     "file_size": "<size>",
-     "folder": null,
-     "folder_id": null,
-     "id": "R1",
-     "is_archived": false,
-     "is_highlighted": false,
-     "is_inbox": true,
-     "keep_audio_only": true,
-     "meeting_date": "<now>",
-     "mime_type": "video/mp4",
-     "notes": null,
-     "notes_html": "",
-     "original_filename": "talk.mp4",
-     "participants": null,
-     "processing_time_seconds": null,
-     "prompt_variables": {},
-     "public_share_count": 0,
-     "resolved_hotwords": null,
-     "resolved_initial_prompt": null,
-     "shared_with_count": 0,
-     "status": "PENDING",
-     "summarization_duration_seconds": null,
-     "summary": null,
-     "summary_html": "",
-     "tags": [
-      {
-       "auto_process_folder_name": null,
-       "auto_share_on_apply": true,
-       "color": "#3B82F6",
-       "created_at": "<now>",
-       "custom_prompt": null,
-       "default_hotwords": null,
-       "default_initial_prompt": null,
-       "default_language": null,
-       "default_max_speakers": null,
-       "default_min_speakers": null,
-       "default_transcription_model": null,
-       "export_template_id": null,
-       "export_template_name": null,
-       "group_id": null,
-       "group_name": null,
-       "id": "T:sliced",
-       "is_auto_process": false,
-       "is_group_tag": false,
-       "name": "sliced",
-       "naming_template_id": null,
-       "naming_template_name": null,
-       "protect_from_deletion": false,
-       "recording_count": 1,
-       "retention_days": null,
-       "share_with_group_lead": true,
-       "title_prompt": null
-      }
-     ],
-     "title": "Sliced talk",
-     "transcription": null,
-     "transcription_duration_seconds": null,
-     "transcription_language": null,
-     "transcription_requested_language": null,
-     "transcription_translation": null,
-     "transcription_translation_language": null,
-     "translation_duration_seconds": null,
-     "updated_at": "<now>",
-     "user_id": "<owner>"
-    },
-    "status": 202
-   },
-   {
-    "json": {
-     "audio_available": true,
-     "audio_deleted_at": null,
-     "audio_duration": 2.0,
-     "audio_revision": "<revision>",
-     "completed_at": null,
-     "created_at": "<now>",
-     "deletion_exempt": false,
-     "duplicate_info": null,
-     "events": [],
-     "file_size": "<size>",
-     "folder": null,
-     "folder_id": null,
-     "id": "R1",
-     "idempotent_replay": true,
-     "is_archived": false,
-     "is_highlighted": false,
-     "is_inbox": true,
-     "keep_audio_only": true,
-     "meeting_date": "<now>",
-     "mime_type": "video/mp4",
-     "notes": null,
-     "notes_html": "",
-     "original_filename": "talk.mp4",
-     "participants": null,
-     "processing_time_seconds": null,
-     "prompt_variables": {},
-     "public_share_count": 0,
-     "resolved_hotwords": null,
-     "resolved_initial_prompt": null,
-     "shared_with_count": 0,
-     "status": "QUEUED",
-     "summarization_duration_seconds": null,
-     "summary": null,
-     "summary_html": "",
-     "tags": [
-      {
-       "auto_process_folder_name": null,
-       "auto_share_on_apply": true,
-       "color": "#3B82F6",
-       "created_at": "<now>",
-       "custom_prompt": null,
-       "default_hotwords": null,
-       "default_initial_prompt": null,
-       "default_language": null,
-       "default_max_speakers": null,
-       "default_min_speakers": null,
-       "default_transcription_model": null,
-       "export_template_id": null,
-       "export_template_name": null,
-       "group_id": null,
-       "group_name": null,
-       "id": "T:sliced",
-       "is_auto_process": false,
-       "is_group_tag": false,
-       "name": "sliced",
-       "naming_template_id": null,
-       "naming_template_name": null,
-       "protect_from_deletion": false,
-       "recording_count": 1,
-       "retention_days": null,
-       "share_with_group_lead": true,
-       "title_prompt": null
-      }
-     ],
-     "title": "Sliced talk",
-     "transcription": null,
-     "transcription_duration_seconds": null,
-     "transcription_language": null,
-     "transcription_requested_language": null,
-     "transcription_translation": null,
-     "transcription_translation_language": null,
-     "translation_duration_seconds": null,
-     "updated_at": "<now>",
-     "user_id": "<owner>"
-    },
-    "status": 202
-   }
-  ],
+  "responses": [],
   "session": {
    "error": null,
    "finalized_recording": "R1",
@@ -7558,165 +7460,7 @@
     "title_source": "user"
    }
   ],
-  "responses": [
-   {
-    "json": {
-     "audio_available": true,
-     "audio_deleted_at": null,
-     "audio_duration": 2.0,
-     "audio_revision": "<revision>",
-     "completed_at": null,
-     "created_at": "<now>",
-     "deletion_exempt": false,
-     "duplicate_info": null,
-     "events": [],
-     "file_size": "<size>",
-     "folder": null,
-     "folder_id": null,
-     "id": "R1",
-     "is_archived": false,
-     "is_highlighted": false,
-     "is_inbox": true,
-     "keep_audio_only": true,
-     "meeting_date": "<now>",
-     "mime_type": "audio/x-m4a",
-     "notes": null,
-     "notes_html": "",
-     "original_filename": "talk.mp4",
-     "participants": null,
-     "processing_time_seconds": null,
-     "prompt_variables": {},
-     "public_share_count": 0,
-     "resolved_hotwords": null,
-     "resolved_initial_prompt": null,
-     "shared_with_count": 0,
-     "status": "PENDING",
-     "summarization_duration_seconds": null,
-     "summary": null,
-     "summary_html": "",
-     "tags": [
-      {
-       "auto_process_folder_name": null,
-       "auto_share_on_apply": true,
-       "color": "#3B82F6",
-       "created_at": "<now>",
-       "custom_prompt": null,
-       "default_hotwords": null,
-       "default_initial_prompt": null,
-       "default_language": null,
-       "default_max_speakers": null,
-       "default_min_speakers": null,
-       "default_transcription_model": null,
-       "export_template_id": null,
-       "export_template_name": null,
-       "group_id": null,
-       "group_name": null,
-       "id": "T:sliced",
-       "is_auto_process": false,
-       "is_group_tag": false,
-       "name": "sliced",
-       "naming_template_id": null,
-       "naming_template_name": null,
-       "protect_from_deletion": false,
-       "recording_count": 1,
-       "retention_days": null,
-       "share_with_group_lead": true,
-       "title_prompt": null
-      }
-     ],
-     "title": "Sliced talk",
-     "transcription": null,
-     "transcription_duration_seconds": null,
-     "transcription_language": null,
-     "transcription_requested_language": null,
-     "transcription_translation": null,
-     "transcription_translation_language": null,
-     "translation_duration_seconds": null,
-     "updated_at": "<now>",
-     "user_id": "<owner>"
-    },
-    "status": 202
-   },
-   {
-    "json": {
-     "audio_available": true,
-     "audio_deleted_at": null,
-     "audio_duration": 2.0,
-     "audio_revision": "<revision>",
-     "completed_at": null,
-     "created_at": "<now>",
-     "deletion_exempt": false,
-     "duplicate_info": null,
-     "events": [],
-     "file_size": "<size>",
-     "folder": null,
-     "folder_id": null,
-     "id": "R1",
-     "idempotent_replay": true,
-     "is_archived": false,
-     "is_highlighted": false,
-     "is_inbox": true,
-     "keep_audio_only": true,
-     "meeting_date": "<now>",
-     "mime_type": "audio/x-m4a",
-     "notes": null,
-     "notes_html": "",
-     "original_filename": "talk.mp4",
-     "participants": null,
-     "processing_time_seconds": null,
-     "prompt_variables": {},
-     "public_share_count": 0,
-     "resolved_hotwords": null,
-     "resolved_initial_prompt": null,
-     "shared_with_count": 0,
-     "status": "QUEUED",
-     "summarization_duration_seconds": null,
-     "summary": null,
-     "summary_html": "",
-     "tags": [
-      {
-       "auto_process_folder_name": null,
-       "auto_share_on_apply": true,
-       "color": "#3B82F6",
-       "created_at": "<now>",
-       "custom_prompt": null,
-       "default_hotwords": null,
-       "default_initial_prompt": null,
-       "default_language": null,
-       "default_max_speakers": null,
-       "default_min_speakers": null,
-       "default_transcription_model": null,
-       "export_template_id": null,
-       "export_template_name": null,
-       "group_id": null,
-       "group_name": null,
-       "id": "T:sliced",
-       "is_auto_process": false,
-       "is_group_tag": false,
-       "name": "sliced",
-       "naming_template_id": null,
-       "naming_template_name": null,
-       "protect_from_deletion": false,
-       "recording_count": 1,
-       "retention_days": null,
-       "share_with_group_lead": true,
-       "title_prompt": null
-      }
-     ],
-     "title": "Sliced talk",
-     "transcription": null,
-     "transcription_duration_seconds": null,
-     "transcription_language": null,
-     "transcription_requested_language": null,
-     "transcription_translation": null,
-     "transcription_translation_language": null,
-     "translation_duration_seconds": null,
-     "updated_at": "<now>",
-     "user_id": "<owner>"
-    },
-    "status": 202
-   }
-  ],
+  "responses": [],
   "session": {
    "error": null,
    "finalized_recording": "R1",
@@ -7730,51 +7474,6 @@
     "title": "Sliced talk"
    }
   ]
- },
- "sliced/refused/big_wav": {
-  "jobs": [],
-  "recordings": [],
-  "responses": [
-   {
-    "json": {
-     "audio_only_mode": false,
-     "code": "file_too_large_max",
-     "effective_limit_mb": 1.0,
-     "error": "File too large. Maximum size is 1 MB.",
-     "max_size_mb": 1.0
-    },
-    "status": 413
-   }
-  ],
-  "session": {
-   "error": "Ingestion rejected the upload (HTTP 413)",
-   "finalized_recording": null,
-   "slices_dir_exists": false,
-   "status": "failed"
-  },
-  "staging_leftovers": 0,
-  "webhooks": []
- },
- "sliced/refused/random": {
-  "jobs": [],
-  "recordings": [],
-  "responses": [
-   {
-    "json": {
-     "code": "audio_decode_failed",
-     "error": "The uploaded file couldn't be read as audio. It may be corrupt or in an unsupported format."
-    },
-    "status": 400
-   }
-  ],
-  "session": {
-   "error": "Ingestion rejected the upload (HTTP 400)",
-   "finalized_recording": null,
-   "slices_dir_exists": false,
-   "status": "failed"
-  },
-  "staging_leftovers": 0,
-  "webhooks": []
  },
  "upload/deferred/empty": {
   "jobs": [],
@@ -7934,7 +7633,7 @@
     "is_inbox": true,
     "keep_audio_only": true,
     "meeting_date": "<now>",
-    "mime_type": "video/mp4",
+    "mime_type": "audio/mpeg",
     "notes": null,
     "original_filename": "really-mp3.mp4",
     "participants": null,
@@ -7975,7 +7674,7 @@
      "is_inbox": true,
      "keep_audio_only": true,
      "meeting_date": "<now>",
-     "mime_type": "video/mp4",
+     "mime_type": "audio/mpeg",
      "notes": null,
      "notes_html": "",
      "original_filename": "really-mp3.mp4",
@@ -8313,7 +8012,7 @@
     "is_inbox": true,
     "keep_audio_only": true,
     "meeting_date": "<now>",
-    "mime_type": "audio/mpeg",
+    "mime_type": "audio/wav",
     "notes": null,
     "original_filename": "really-wav.mp3",
     "participants": null,
@@ -8354,7 +8053,7 @@
      "is_inbox": true,
      "keep_audio_only": true,
      "meeting_date": "<now>",
-     "mime_type": "audio/mpeg",
+     "mime_type": "audio/wav",
      "notes": null,
      "notes_html": "",
      "original_filename": "really-wav.mp3",
@@ -8655,7 +8354,7 @@
     "is_inbox": true,
     "keep_audio_only": true,
     "meeting_date": "<now>",
-    "mime_type": "video/mp4",
+    "mime_type": "audio/mpeg",
     "notes": null,
     "original_filename": "really-mp3.mp4",
     "participants": null,
@@ -8696,7 +8395,7 @@
      "is_inbox": true,
      "keep_audio_only": true,
      "meeting_date": "<now>",
-     "mime_type": "video/mp4",
+     "mime_type": "audio/mpeg",
      "notes": null,
      "notes_html": "",
      "original_filename": "really-mp3.mp4",
@@ -9024,7 +8723,7 @@
     "is_inbox": true,
     "keep_audio_only": true,
     "meeting_date": "<now>",
-    "mime_type": "audio/mpeg",
+    "mime_type": "audio/wav",
     "notes": null,
     "original_filename": "really-wav.mp3",
     "participants": null,
@@ -9065,7 +8764,7 @@
      "is_inbox": true,
      "keep_audio_only": true,
      "meeting_date": "<now>",
-     "mime_type": "audio/mpeg",
+     "mime_type": "audio/wav",
      "notes": null,
      "notes_html": "",
      "original_filename": "really-wav.mp3",

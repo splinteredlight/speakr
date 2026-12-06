@@ -13,8 +13,9 @@ underneath. This test checks:
 - without loading.js the app removes the overlay itself;
 - a page whose script never hides the overlay (/account without
   loading.js) is shown by the 8 second fallback;
-- when app.modular.js does not load, the app's template stays hidden and
-  the overlay says so and offers a reload, which loads the app;
+- when app.modular.js (or its bundle) does not load, the app's template
+  stays hidden and the overlay says so and offers a reload, which loads
+  the app;
 - a link to a recording opens that recording and not, first, the one that
   was open last.
 
@@ -39,12 +40,12 @@ playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("S
 
 from browser_checks import PageProblems, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import TITLES  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 
 THEMES = ("default", "cards", "classic", "desk", "focus", "workspace")
 DESKTOP = {"width": 1280, "height": 800}
@@ -53,6 +54,8 @@ PHONE = {"width": 390, "height": 844}
 SHOWN_WITHIN = 6000
 FALLBACK_WITHIN = 14000
 LIST = re.compile(r"/api/recordings(\?.*)?$")
+# The main app's script: the source module, or the entry of the bundle (#725)
+APP_SCRIPT = re.compile(r"/static/(js/app\.modular\.js|dist/app\.modular-[A-Z0-9]{8}\.js)")
 
 # What the page looks like at the moment the overlay goes: recorded by an
 # observer on <html> that is installed before any script of the page runs.
@@ -239,23 +242,91 @@ def test_a_page_that_never_hides_the_overlay_is_shown_after_8_seconds(browser, a
         context.close()
 
 
+RELOAD_COUNT = "() => Object.entries(sessionStorage).filter(([k]) => k.startsWith('speakr-startup-reloads:')).map(([, v]) => v)"
+
+
 def test_an_app_that_does_not_start_offers_a_reload(browser, account):
     context, page, problems = session(browser, account)
+    hits = []
+    # Page loads are counted, not requests: with the bundle (#725) one load can
+    # request the entry twice, by its modulepreload link and by its script tag.
+    loads = {"n": 0}
+    page.on("framenavigated", lambda frame: loads.__setitem__("n", loads["n"] + 1) if frame == page.main_frame else None)
     try:
-        page.route(re.compile(r"/static/js/app\.modular\.js"), lambda route: route.abort())
+        context.route(APP_SCRIPT, lambda route: (hits.append(route.request.url), route.abort()))
         page.goto(f"{BASE}/")
         stalled = page.locator(".app-loading-overlay.app-loading-stalled")
-        stalled.wait_for(state="visible", timeout=FALLBACK_WITHIN)
+        # The page loads again on its own twice (#712) before it offers the button.
+        stalled.wait_for(state="visible", timeout=FALLBACK_WITHIN + 10000)
         assert en("server.loadingOverlay.stalled") in stalled.inner_text()
         # The template of the app stays hidden behind the overlay
         state = page.evaluate("""() => ({loading: document.documentElement.classList.contains('app-loading'),
             cloak: document.querySelector('#app').hasAttribute('v-cloak'),
             opacity: getComputedStyle(document.querySelector('#app')).opacity})""")
         assert state == {"loading": True, "cloak": True, "opacity": "0"}, state
-        page.unroute(re.compile(r"/static/js/app\.modular\.js"))
+        assert page.evaluate(RELOAD_COUNT) == ["2"]
+        assert hits, "the app script was not requested"
+        assert loads["n"] == 3, loads
+        # No further reload: the count stays.
+        settled = len(hits)
+        page.wait_for_timeout(4000)
+        assert loads["n"] == 3, loads
+        assert len(hits) == settled, hits
+        context.unroute(APP_SCRIPT)
         stalled.get_by_role("button", name=en("server.loadingOverlay.reload")).click()
         page.wait_for_function(SHOWN, timeout=30000)
         assert page.locator(".app-loading-stalled").count() == 0
+        assert page.evaluate(RELOAD_COUNT) == []
+    finally:
+        context.close()
+
+
+def test_an_app_whose_script_failed_once_starts_without_a_click(browser, account):
+    context, page, problems = session(browser, account)
+    hits = []
+
+    def fail_once(route):
+        hits.append(route.request.url)
+        if len(hits) == 1:
+            route.abort()
+        else:
+            route.continue_()
+    try:
+        context.route(APP_SCRIPT, fail_once)
+        page.goto(f"{BASE}/")
+        page.wait_for_function(SHOWN, timeout=30000)
+        assert len(hits) >= 1
+        assert page.locator(".app-loading-stalled").count() == 0
+        assert page.evaluate(RELOAD_COUNT) == []
+    finally:
+        context.close()
+
+
+def test_a_blocked_module_script_from_another_site_does_not_reload_the_page(browser, account):
+    # A proxy such as Cloudflare can add its own module script to each page
+    # (#763). The content security policy blocks that script, so its element
+    # fires "error". Only the scripts of Speakr itself count as a failed start.
+    context, page, problems = session(browser, account)
+    loads = {"n": 0}
+    page.on("framenavigated", lambda frame: loads.__setitem__("n", loads["n"] + 1) if frame == page.main_frame else None)
+
+    def add_beacon(route):
+        if route.request.resource_type != "document":
+            route.continue_()
+            return
+        response = route.fetch()
+        body = response.text().replace(
+            "</head>",
+            '<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v1"></script></head>', 1)
+        route.fulfill(response=response, body=body)
+    try:
+        context.route(f"{BASE}/", add_beacon)
+        page.goto(f"{BASE}/")
+        page.wait_for_function(SHOWN, timeout=30000)
+        page.wait_for_timeout(5000)
+        assert loads["n"] == 1, loads
+        assert page.locator(".app-loading-stalled").count() == 0
+        assert page.evaluate(RELOAD_COUNT) == []
     finally:
         context.close()
 

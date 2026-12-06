@@ -174,12 +174,13 @@ def resolve_media_mime(path, codec_info=None, has_video=None, timeout=10):
 def served_media_mime(mime, path=None):
     """Content type for serving a stored recording (#438).
 
-    The stored type came from the uploaded file's extension, so an audio file
-    named ``.html`` was stored as ``text/html`` and opened as a page on the
-    app's own origin. Anything other than ``audio/*`` or ``video/*`` is served
-    as ``application/octet-stream``; media elements still play it, and a
-    browser never renders it as a document. Without a stored type, the type is
-    guessed from ``path`` under the same rule.
+    A stored type once came from the uploaded file's extension, so an audio
+    file named ``.html`` was stored as ``text/html`` and opened as a page on
+    the app's own origin; rows stored then keep that type. Anything other than
+    ``audio/*`` or ``video/*`` is served as ``application/octet-stream``;
+    media elements still play it, and a browser never renders it as a
+    document. Without a stored type, the type is guessed from ``path`` under
+    the same rule.
     """
     if not mime and path:
         mime = guess_media_type(path)
@@ -187,6 +188,45 @@ def served_media_mime(mime, path=None):
     if base.startswith(('audio/', 'video/')):
         return mime
     return 'application/octet-stream'
+
+
+# Other names of the types resolve_media_mime gives a container. An extension
+# whose type is one of these names the same format as the contents.
+_MIME_ALIASES = {
+    'audio/x-wav': 'audio/wav',
+    'audio/wave': 'audio/wav',
+    'audio/vnd.wave': 'audio/wav',
+    'audio/x-m4a': 'audio/mp4',
+    'audio/m4a': 'audio/mp4',
+    'audio/opus': 'audio/ogg',
+    'audio/x-flac': 'audio/flac',
+    'audio/mp3': 'audio/mpeg',
+    'audio/x-aiff': 'audio/aiff',
+}
+
+
+def _canonical_mime(mime):
+    base = (mime or '').split(';')[0].strip().lower()
+    return _MIME_ALIASES.get(base, base)
+
+
+def stored_media_mime(path, codec_info=None, has_video=None):
+    """The type to store for a recording's media file (#759).
+
+    The type of the contents from :func:`resolve_media_mime` (the extension
+    only when the probe fails), under the :func:`served_media_mime` floor: an
+    MP3 named ``.flac`` is ``audio/mpeg``, an audio-only MP4 ``audio/mp4``.
+    When the extension names the same format as the contents, its type is
+    kept, so a ``.wav`` stays ``audio/x-wav`` and a ``.m4a`` ``audio/x-m4a``.
+    ``codec_info`` must describe ``path`` itself, not a file it was converted
+    from; ``has_video=True`` keeps a retained video a video.
+    """
+    resolved = resolve_media_mime(path, codec_info=codec_info, has_video=has_video)
+    if not has_video:
+        guessed = guess_media_type(path)
+        if guessed and _canonical_mime(guessed) == _canonical_mime(resolved):
+            resolved = guessed
+    return served_media_mime(resolved)
 
 
 def stale_media_request(recording):
@@ -215,6 +255,42 @@ def stale_media_response(recording):
     response.headers['Cache-Control'] = 'no-store'
     response.headers['X-Audio-Revision'] = recording.audio_revision or ''
     return response
+
+
+def stale_media_redirect_response(recording, download=False):
+    """The 410 for a stale_media_request, before a redirect to the object store.
+
+    The object store compares If-Range with its own ETag, so the revision is
+    checked before the redirect. None when the request may be redirected: a
+    download is never refused for a revision, and a request that does not
+    continue an earlier file is not stale. Every audio route with a redirect
+    branch uses it (web, public share, API v1; #707, #720).
+    """
+    if not download and stale_media_request(recording):
+        return stale_media_response(recording)
+    return None
+
+
+def recording_media_response(recording, path, mimetype, download=False, download_name=None):
+    """A recording's stored audio file from local storage (#707, #720).
+
+    A download is served as an attachment and is never refused for a
+    revision. Anything else passes through versioned_media_response: it has
+    the X-Audio-Revision header, and a stale_media_request is the 410. A range
+    past the end of the file stays the 416 that send_file raises (#703).
+    """
+    from flask import send_file
+    response = send_file(path, mimetype=mimetype, as_attachment=download,
+                         download_name=download_name, conditional=True)
+    if download:
+        if download_name:
+            # The header the object-storage redirect sends too: a non-ASCII
+            # name as RFC 5987 filename* beside recording-<id><ext> (#755).
+            from src.utils.filenames import content_disposition, download_fallback_name
+            response.headers['Content-Disposition'] = content_disposition(
+                download_name, download_fallback_name(f'recording-{recording.id}', download_name))
+        return sandbox_media_response(response)
+    return versioned_media_response(response, recording)
 
 
 def versioned_media_response(response, recording):

@@ -14,6 +14,7 @@ export function useFolders({
     recordings,
     availableFolders,
     filterFolder,
+    foldersEnabled = { value: false },
     selectedRecording,
     showToast,
     setGlobalError
@@ -64,6 +65,12 @@ export function useFolders({
         if (!id || id === 'none' || !window.SpeakrFolderTree) return false;
         return window.SpeakrFolderTree.hasChildren(availableFolders.value, Number(id));
     });
+
+    // The folder filter of the list: folders are on and the user has one.
+    const showsFolderFilter = computed(() => !!foldersEnabled.value && (availableFolders.value || []).length > 0);
+
+    // The "Include subfolders" option of the folder filter.
+    const canIncludeSubfolders = computed(() => !!foldersEnabled.value && selectedFolderHasChildren.value);
 
     const getAvailableFoldersForRecording = () => {
         if (!availableFolders.value) return [];
@@ -132,62 +139,6 @@ export function useFolders({
         return assignFolderToRecording(recordingId, null);
     };
 
-    const bulkAssignFolder = async (recordingIds, folderId) => {
-        try {
-            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
-
-            const response = await fetch('/api/recordings/bulk/folder', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRFToken': csrfToken
-                },
-                body: JSON.stringify({
-                    recording_ids: recordingIds,
-                    folder_id: folderId || null
-                })
-            });
-
-            if (!response.ok) {
-                const errorData = await response.json();
-                throw new Error(errorData.error || t('errors.updateFoldersFailed'));
-            }
-
-            const result = await response.json();
-
-            // Update local recording data
-            recordingIds.forEach(id => {
-                const recording = recordings.value.find(r => r.id === id);
-                if (recording) {
-                    recording.folder_id = folderId || null;
-                    recording.folder = folderId ? availableFolders.value?.find(f => f.id === folderId) : null;
-                }
-            });
-
-            // Update folder recording counts
-            if (availableFolders.value) {
-                availableFolders.value.forEach(f => {
-                    const count = recordings.value.filter(r => r.folder_id === f.id).length;
-                    f.recording_count = count;
-                });
-            }
-
-            if (folderId) {
-                const folder = availableFolders.value?.find(f => f.id === folderId);
-                showToast(t(result.updated_count === 1 ? 'messages.recordingsMovedToFolder' : 'messages.recordingsMovedToFolderPlural', { count: result.updated_count, name: folder?.name || t('sharing.unknown') }), 'fa-folder', 2000, 'success');
-            } else {
-                showToast(t(result.updated_count === 1 ? 'messages.recordingsRemovedFromFolder' : 'messages.recordingsRemovedFromFolderPlural', { count: result.updated_count }), 'fa-folder-minus', 2000, 'success');
-            }
-
-            return result;
-
-        } catch (error) {
-            console.error('Error bulk updating folders:', error);
-            setGlobalError(t('errors.updateFoldersFailedDetail', { error: error.message }));
-            return null;
-        }
-    };
-
     return {
         // Methods
         getRecordingFolder,
@@ -200,8 +151,9 @@ export function useFolders({
         folderOptionLabel,
         folderIndentStyle,
         selectedFolderHasChildren,
+        showsFolderFilter,
+        canIncludeSubfolders,
         assignFolderToRecording,
-        removeRecordingFromFolder,
-        bulkAssignFolder
+        removeRecordingFromFolder
     };
 }

@@ -5,8 +5,8 @@ and its tools, prompts and compaction modules.
 Covers: toolbox availability gating, filter scoping, notes ownership,
 transcript pagination, result truncation, history sanitization/compaction,
 and the agent loop itself (native tool-calling and prompted-JSON modes,
-duplicate-call guard, forced finals, budget errors, legacy fallback) using a
-scripted fake LLM. No network, no real LLM.
+duplicate-call guard, forced finals, budget errors, wall-clock deadline
+checks, legacy fallback) using a scripted fake LLM. No network, no real LLM.
 
 Run: docker exec speakr-dev python -m pytest tests/test_inquire_agent.py -q
 """
@@ -217,11 +217,11 @@ def test_tools_refuse_out_of_scope(data):
 
 def test_notes_never_on_foreign_recordings(data):
     with app.app_context():
-        # Even if a foreign recording somehow lands in scope (e.g. shared),
-        # notes remain owner-only.
+        # On a foreign recording in scope (e.g. shared) the tool reads the
+        # user's own personal notes, never the owner's; here there are none.
         ctx = ia.ToolContext(data['owner'], {}, {data['r3']}, {'summaries': True, 'notes': True})
         res = ia.tool_get_notes(ctx, {'recording_id': data['r3']})
-        assert 'error' in res and 'own recordings' in res['error']
+        assert 'error' in res and 'notes' not in res
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +312,45 @@ def test_search_tool_modes_and_keyword_fallback(data, monkeypatch):
         res = ia.tool_search_transcripts(ctx, {'query': 'MR rate', 'mode': 'semantic'})
         assert res['search_type'] == 'semantic' and res['result_count'] == 0
         assert sem_calls and not kw_calls
+
+
+def test_search_tool_marks_a_keyword_fallback(data, monkeypatch):
+    """#723: a semantic search that fell back to keywords is reported, and its scores are not similarities."""
+    from src.services.embeddings import SearchResults
+    with app.app_context():
+        r1 = db.session.get(Recording, data['r1'])
+        chunk = NS(id=990002, recording_id=r1.id, recording=r1, speaker_name='Bob',
+                   start_time=10.0, chunk_index=1, content='the MR rate improved')
+        kw_calls = []
+        monkeypatch.setattr('src.services.inquire_tools.semantic_search_chunks',
+                            lambda uid, q, f, k: SearchResults([(chunk, 1.0)], 'keyword', 'embedding_api_unavailable'))
+        monkeypatch.setattr('src.services.inquire_tools.basic_text_search_chunks',
+                            lambda uid, q, f, k: kw_calls.append(q) or [])
+        ctx = ia.ToolContext(data['owner'], {}, {data['r1']}, {'summaries': True, 'notes': False})
+        assert ctx.keyword_fallback_reason is None
+        res = ia.tool_search_transcripts(ctx, {'query': 'MR rate'})
+        assert res['search_type'] == 'keyword'
+        assert res['results'][0]['keyword_score'] == 1.0
+        assert 'similarity' not in res['results'][0]
+        assert ctx.keyword_fallback_reason == 'embedding_api_unavailable'
+        assert not kw_calls  # the same keyword search is not run twice
+
+
+def test_search_tool_names_the_scores_of_an_added_keyword_pass(data, monkeypatch):
+    with app.app_context():
+        r1 = db.session.get(Recording, data['r1'])
+        sem = NS(id=990003, recording_id=r1.id, recording=r1, speaker_name=None,
+                 start_time=1.0, chunk_index=0, content='budget talk')
+        kw = NS(id=990004, recording_id=r1.id, recording=r1, speaker_name=None,
+                start_time=2.0, chunk_index=1, content='MR rate')
+        monkeypatch.setattr('src.services.inquire_tools.semantic_search_chunks', lambda uid, q, f, k: [(sem, 0.91)])
+        monkeypatch.setattr('src.services.inquire_tools.basic_text_search_chunks', lambda uid, q, f, k: [(kw, 1.0)])
+        ctx = ia.ToolContext(data['owner'], {}, {data['r1']}, {'summaries': True, 'notes': False})
+        res = ia.tool_search_transcripts(ctx, {'query': 'MR rate'})
+        assert res['search_type'] == 'semantic+keyword'
+        assert res['results'][0]['similarity'] == 0.91 and 'keyword_score' not in res['results'][0]
+        assert res['results'][1]['keyword_score'] == 1.0 and 'similarity' not in res['results'][1]
+        assert ctx.keyword_fallback_reason is None
 
 
 def test_basic_text_search_ranks_before_limiting(data):
@@ -656,6 +695,109 @@ def test_loop_budget_exceeded_event(data):
     fake = FakeLLM([TokenBudgetExceeded('over budget', 101)])
     events = _run(data, fake)
     assert events[-1].get('budget_exceeded') is True
+
+
+def test_tool_call_is_skipped_once_the_deadline_has_passed(data, monkeypatch):
+    """The wall-clock budget is checked before the tool runs, not only at the
+    top of the next loop iteration: the call is not started, and the model
+    gets a machine-readable result saying so."""
+    os.environ['INQUIRE_AGENT_TOOL_MODE'] = 'native'
+    budget = {'seconds': 120}
+    monkeypatch.setattr(ia, '_timeout_seconds', lambda: budget['seconds'])
+    args = json.dumps({'recording_id': data['r1'], 'limit': 5})
+
+    def stream_then_expire():
+        yield tool_chunk(0, 'c1', 'get_transcript', args)
+        budget['seconds'] = -1  # the budget is gone before the tool runs
+
+    fake = FakeLLM([
+        stream_then_expire(),
+        [text_chunk('Answer from the evidence already gathered. ' * 6)],
+    ])
+    events = _run(data, fake)
+
+    tool_msg = next(m for m in fake.calls[1]['messages'] if m.get('role') == 'tool')
+    assert '"timed_out": true' in tool_msg['content']
+    assert 'time budget exhausted' in tool_msg['content']
+    assert 'sentence number' not in tool_msg['content']  # the transcript was never read
+    steps = [e['agent_step'] for e in events if 'agent_step' in e]
+    assert steps[-1]['status'] == 'error'
+    assert fake.calls[1]['tools'] is None  # the late call no longer offers tools
+    joined = ''.join(e['delta'] for e in events if 'delta' in e)
+    assert 'Answer from the evidence already gathered.' in joined  # the forced final is not cut
+    assert events[-1].get('end_of_stream') is True
+
+
+def test_deadline_mid_stream_cuts_the_answer_and_closes_normally(data, monkeypatch):
+    """Chunks are checked as they arrive: the answer stops at the deadline,
+    says so, and still ends with the normal closing events."""
+    os.environ['INQUIRE_AGENT_TOOL_MODE'] = 'native'
+    budget = {'seconds': 120}
+    monkeypatch.setattr(ia, '_timeout_seconds', lambda: budget['seconds'])
+
+    def stream_then_expire():
+        yield text_chunk('A partial answer long enough to stream live to the user. ' * 6)
+        budget['seconds'] = -1
+        yield text_chunk('THIS TEXT MUST NOT ARRIVE')
+
+    fake = FakeLLM([stream_then_expire()])
+    events = _run(data, fake)
+    deltas = [e['delta'] for e in events if 'delta' in e]
+    joined = ''.join(deltas)
+    assert 'A partial answer long enough to stream live' in joined
+    assert 'THIS TEXT MUST NOT ARRIVE' not in joined
+    assert deltas[-1] == ia._TIME_BUDGET_NOTICE
+    assert event_types(events)[-1] == 'end_of_stream'
+    assert len(fake.calls) == 1
+
+
+def test_prompt_mode_answers_once_without_tools_after_the_deadline(data, monkeypatch):
+    """Once the budget is spent, prompt mode makes one forced-final call that
+    answers from the evidence already gathered; no further tool runs."""
+    os.environ['INQUIRE_AGENT_TOOL_MODE'] = 'prompt'
+    budget = {'seconds': 120}
+    monkeypatch.setattr(ia, '_timeout_seconds', lambda: budget['seconds'])
+    from src.services import inquire_tools
+    real_list = inquire_tools.tool_list_recordings
+
+    def list_then_expire(ctx, args):
+        result = real_list(ctx, args)
+        budget['seconds'] = -1  # the tool finished just as the budget ran out
+        return result
+
+    monkeypatch.setattr(inquire_tools, 'tool_list_recordings', list_then_expire)
+    fake = FakeLLM([
+        nonstream_response(json.dumps({'tool': 'list_recordings', 'arguments': {}})),
+        nonstream_response('The final answer.'),
+        nonstream_response('MUST NOT BE ASKED FOR'),
+    ])
+    events = _run(data, fake)
+    assert len(fake.calls) == 2
+    assert any('Step budget exhausted' in (m.get('content') or '') for m in fake.calls[1]['messages'])
+    deltas = [e['delta'] for e in events if 'delta' in e]
+    assert deltas == ['The final answer.']
+    assert events[-1].get('end_of_stream') is True
+
+
+def test_in_budget_turn_is_unchanged(data, monkeypatch):
+    """A turn inside the budget runs its tool and streams its answer exactly
+    as before, with no notice appended."""
+    os.environ['INQUIRE_AGENT_TOOL_MODE'] = 'native'
+    monkeypatch.setattr(ia, '_timeout_seconds', lambda: 120)
+    args = json.dumps({'recording_id': data['r1'], 'limit': 5})
+    fake = FakeLLM([
+        [tool_chunk(0, 'c1', 'get_transcript', args)],
+        [text_chunk('The answer is ' * 30)],
+    ])
+    events = _run(data, fake)
+    steps = [e['agent_step'] for e in events if 'agent_step' in e]
+    assert steps[0]['status'] == 'running' and steps[1]['status'] == 'done'
+    summary = next(e['agent_summary'] for e in events if 'agent_summary' in e)
+    assert summary['steps'] == 1
+    assert 'delta' in event_types(events)
+    assert all(e.get('delta') != ia._TIME_BUDGET_NOTICE for e in events if 'delta' in e)
+    assert fake.calls[1]['tools'] is not None
+    assert events[-1].get('end_of_stream') is True
 
 
 def test_loop_fallback_to_legacy(data):

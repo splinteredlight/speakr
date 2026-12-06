@@ -17,6 +17,7 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,6 +34,7 @@ from src.services.transcription.base import TranscriptionRequest, TranscriptionR
 from src.utils.error_formatting import is_transcription_error
 import src.tasks.processing as proc
 from tests.test_asr_async_jobs import BASE, FakeWhisperX, _connector
+from tests.support import login_client
 
 app.config['WTF_CSRF_ENABLED'] = False
 app.config['TESTING'] = True
@@ -141,17 +143,7 @@ def _job(recording, job_type='transcribe', status='queued', **fields):
     return _Ids(job)
 
 
-def _client(user_id):
-    # The tests hold one app context, and flask-login keeps the user of the
-    # last request on it: a request as someone else starts without it.
-    from flask import g, has_app_context
-    if has_app_context():
-        g.pop('_login_user', None)
-    client = app.test_client()
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user_id)
-        s['_fresh'] = True
-    return client
+_client = partial(login_client, app, clear="pop")
 
 
 def _cancel(user_id, job_id):
@@ -227,8 +219,8 @@ def test_a_waiting_first_transcription_is_removed_and_the_recording_is_canceled(
     assert card['t'] == 'Processing canceled' and 'Reprocess' in card['g']
     # The audio is kept and the status is one the reprocess route accepts.
     assert recording.audio_path == 'local://m.wav'
-    from src.services.reprocessing import IN_PROGRESS
-    assert recording.status not in IN_PROGRESS
+    from src.services.reprocessing import is_processing
+    assert not is_processing(recording)
     _assert_no_notice(notices)
 
 
@@ -347,8 +339,8 @@ def test_a_canceled_translation_leaves_the_recording_alone():
     assert (recording.status, recording.transcription, recording.summary) == ('COMPLETED', TRANSCRIPT, SUMMARY)
 
 
-@pytest.mark.parametrize('job_type', ['stitch', 'merge'])
-def test_assembly_jobs_are_not_canceled(job_type):
+@pytest.mark.parametrize('job_type', ['stitch', 'merge', 'ingest_upload'])
+def test_jobs_that_still_have_to_produce_the_audio_are_not_canceled(job_type):
     recording = _recording()
     job = _job(recording, job_type=job_type, status='queued')
     response = _cancel(recording.user_id, job.id)
@@ -370,7 +362,8 @@ def test_another_user_gets_403_and_a_missing_job_404():
     assert _cancel(recording.user_id, 987654321).status_code == 404
 
 
-def test_an_administrator_may_cancel_an_active_job_but_not_remove_a_finished_one():
+def test_an_administrator_may_cancel_an_active_job_and_remove_a_finished_one():
+    """The rule of src/services/job_actions.py: the owner, or a full administrator."""
     recording = _recording()
     running = _job(recording, status='processing')
     done = _job(_recording(db.session.get(User, recording.user_id), status='COMPLETED'),
@@ -380,8 +373,8 @@ def test_an_administrator_may_cancel_an_active_job_but_not_remove_a_finished_one
     try:
         assert _cancel(admin_id, running.id).status_code == 202
         assert _fresh(ProcessingJob, running.id).cancel_requested_at is not None
-        assert _cancel(admin_id, done.id).status_code == 403
-        assert _exists(done.id) is not None
+        assert _cancel(admin_id, done.id).status_code == 200
+        assert _exists(done.id) is None
     finally:
         # SHARED-DB: other files count the administrators.
         db.session.rollback()
@@ -507,7 +500,7 @@ def _run_transcription(job, connector, tmp_path, *, chunks=0, converted=None, on
          patch.object(proc, 'ENABLE_INQUIRE_MODE', False), \
          patch.object(proc, 'ENABLE_AUTO_EXPORT', False), \
          patch.object(proc.time, 'sleep'), \
-         patch.object(proc.transcription_tracker, 'check_budget', return_value=(True, 0, None)), \
+         patch.object(proc.budget, 'check_budget', return_value=(True, 0, None)), \
          patch.object(proc.transcription_tracker, 'record_usage', side_effect=on_usage) as usage, \
          patch.object(proc, 'generate_title_task') as title, \
          patch.object(proc, 'generate_summary_only_task') as summary, \

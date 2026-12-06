@@ -7,6 +7,7 @@ from flask import current_app
 
 from src.database import db
 from src.models import Recording
+from src.models.recording_status import SETTLED_STATUSES
 from src.services.storage import get_storage_service
 from src.utils.localization import api_error
 from src.utils.log_filters import loggable_locator
@@ -46,6 +47,14 @@ def is_recording_exempt_from_deletion(recording):
     """
     # Manual exemption flag
     if recording.deletion_exempt:
+        return True
+
+    # A folder that protects its recordings, also while folders are off: a
+    # deletion cannot be undone (folder_assign.protecting_folder). The folder's
+    # retention_days other than -1 is stored but not applied.
+    from src.services.folder_assign import protecting_folder
+    folder = protecting_folder(recording)
+    if folder is not None and (folder.protect_from_deletion or folder.retention_days == -1):
         return True
 
     # Check if any of the recording's tags protect it from deletion
@@ -130,7 +139,7 @@ def process_auto_deletion():
         # or PROCESSING, so an in-flight backlog can't be swept mid-work)
         # In audio_only mode: Skip recordings where audio was already deleted
         # In full_recording mode: Include all (to catch audio-only deletions for full cleanup)
-        settled_statuses = ['COMPLETED', 'FAILED']
+        settled_statuses = SETTLED_STATUSES
         if _self.DELETION_MODE == 'audio_only':
             all_recordings = Recording.query.filter(
                 Recording.status.in_(settled_statuses),
@@ -248,10 +257,10 @@ def remove_recording_audio(recording, reason='user'):
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "GLOBAL_RETENTION_DAYS": ('global_retention_days', 'GLOBAL_RETENTION_DAYS', 0),
-    "DELETION_MODE": ('deletion_mode', 'DELETION_MODE', 'full_recording'),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_AUTO_DELETION',
+    'GLOBAL_RETENTION_DAYS',
+    'DELETION_MODE',
+)

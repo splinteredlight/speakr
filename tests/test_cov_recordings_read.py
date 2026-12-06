@@ -186,13 +186,43 @@ def new_client():
     return app.test_client()
 
 
+@contextmanager
+def _sharing(enabled):
+    """Internal sharing as the hot-applied setting and as the copied module flag."""
+    with patch("src.app.ENABLE_INTERNAL_SHARING", enabled), \
+         patch.object(rec_module, "ENABLE_INTERNAL_SHARING", enabled):
+        yield
+
+
+def _share(rec, owner, viewer):
+    from src.models import InternalShare
+    db.session.add(InternalShare(recording_id=rec.id, owner_id=owner.id,
+                                 shared_with_user_id=viewer.id))
+    db.session.commit()
+
+
+def _list_ids(user_id, **params):
+    params.setdefault("per_page", 100)
+    c = new_client()
+    login(c, user_id)
+    resp = c.get("/api/recordings", query_string=params)
+    assert resp.status_code == 200, resp.get_json()
+    return {r["id"] for r in resp.get_json()["recordings"]}
+
+
 # --------------------------------------------------------------------------- #
 # Module-level cleanup
 # --------------------------------------------------------------------------- #
 
 def teardown_module(module):
+    from src.models import InternalShare, SharedRecordingState
     with app.app_context():
         users = User.query.filter(User.username.like(f"{_PREFIX}_%")).all()
+        rec_ids = [r.id for u in users for r in Recording.query.filter_by(user_id=u.id).all()]
+        if rec_ids:
+            InternalShare.query.filter(InternalShare.recording_id.in_(rec_ids)).delete(synchronize_session=False)
+            SharedRecordingState.query.filter(
+                SharedRecordingState.recording_id.in_(rec_ids)).delete(synchronize_session=False)
         for u in users:
             for r in Recording.query.filter_by(user_id=u.id).all():
                 RecordingTag.query.filter_by(recording_id=r.id).delete()
@@ -240,6 +270,31 @@ def test_get_recordings_lists_only_owner(owner, other):
     ids = {r["id"] for r in resp.get_json()}
     assert mine_id in ids
     assert theirs_id not in ids
+
+
+def test_simple_recording_list_does_not_render_markdown(owner):
+    """The compatibility list keeps the HTML keys but does no Markdown work."""
+    with _db():
+        u = db.session.get(User, owner)
+        first = make_recording(u, title="md-one", summary="## Summary\n\n**bold**")
+        first.notes = "Notes with *emphasis* and a [link](https://example.com)"
+        second = make_recording(u, title="md-two", summary="- a list item")
+        second.notes = "Another **note**"
+        db.session.commit()
+        mine = {first.id, second.id}
+
+    c = new_client()
+    login(c, owner)
+    with patch("src.models.recording.md_to_html") as md_to_html:
+        resp = c.get("/recordings")
+
+    assert resp.status_code == 200
+    rows = {r["id"]: r for r in resp.get_json()}
+    assert mine <= set(rows)
+    for recording_id in mine:
+        assert rows[recording_id]["notes_html"] == ""
+        assert rows[recording_id]["summary_html"] == ""
+    md_to_html.assert_not_called()
 
 
 def test_get_recordings_unauthenticated_returns_empty_array():
@@ -428,6 +483,102 @@ def test_paginated_text_search_by_title(owner):
     ids = {r["id"] for r in resp.get_json()["recordings"]}
     assert match_id in ids
     assert nomatch_id not in ids
+
+
+def test_paginated_list_includes_internally_shared_recordings(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-mine").id
+        shared = make_recording(sharer, title="scope-shared")
+        shared_id = shared.id
+        unshared_id = make_recording(sharer, title="scope-unshared").id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner)
+    assert mine_id in ids
+    assert shared_id in ids
+    assert unshared_id not in ids
+
+
+def test_paginated_list_hides_shared_recordings_when_sharing_is_off(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-off-mine").id
+        shared = make_recording(sharer, title="scope-off-shared")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(False):
+        ids = _list_ids(owner)
+    assert mine_id in ids
+    assert shared_id not in ids
+
+
+def test_paginated_list_shows_a_shared_recording_that_is_still_processing(owner, other):
+    """A share whose status is outside TRANSCRIPT_NOT_READY_STATUSES is listed
+    (recording_access.listed_condition), even while it is still processing."""
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title="scope-processing", status="PROCESSING")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner)
+    assert shared_id in ids
+
+
+def test_paginated_shared_filter_returns_only_shared_rows(owner, other):
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        mine_id = make_recording(viewer, title="scope-shared-filter-mine").id
+        shared = make_recording(sharer, title="scope-shared-filter-theirs")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner, shared="true")
+    assert shared_id in ids
+    assert mine_id not in ids
+
+
+def test_paginated_search_finds_a_shared_recording(owner, other):
+    marker = f"sharedterm{uuid.uuid4().hex[:8]}"
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title=f"review {marker}")
+        shared_id = shared.id
+        _share(shared, sharer, viewer)
+
+    with _sharing(True):
+        ids = _list_ids(owner, q=marker)
+    assert shared_id in ids
+
+
+def test_paginated_list_with_no_accessible_recordings_returns_empty_page(owner, other):
+    """A user whose only access is a share gets the empty page, not an error."""
+    with _db():
+        viewer = db.session.get(User, owner)
+        sharer = db.session.get(User, other)
+        shared = make_recording(sharer, title="scope-empty")
+        _share(shared, sharer, viewer)
+
+    with _sharing(False):
+        c = new_client()
+        login(c, owner)
+        resp = c.get("/api/recordings?per_page=100")
+    body = resp.get_json()
+    assert resp.status_code == 200
+    assert body["recordings"] == []
+    assert body["pagination"]["total"] == 0
+    assert body["pagination"]["total_pages"] == 0
+    assert body["pagination"]["has_next"] is False
 
 
 def test_paginated_tag_filter(owner):
@@ -916,7 +1067,9 @@ def test_status_only_not_found(owner):
     assert resp.status_code == 404
 
 
-def test_full_status_owner(owner):
+def test_old_status_address_returns_the_small_status(owner):
+    # /status/<id> answers like /recording/<id>/status, not with the whole
+    # recording (#728).
     with _db():
         u = db.session.get(User, owner)
         rid = make_recording(u, title="full-status").id
@@ -924,7 +1077,21 @@ def test_full_status_owner(owner):
     login(c, owner)
     resp = c.get(f"/status/{rid}")
     assert resp.status_code == 200
-    assert resp.get_json()["id"] == rid
+    body = resp.get_json()
+    assert set(body) == {"status", "audio_ready", "audio_revision"}
+    assert body == c.get(f"/recording/{rid}/status").get_json()
+
+
+def test_old_status_address_does_not_refresh_the_recording(owner, monkeypatch):
+    with _db():
+        u = db.session.get(User, owner)
+        rid = make_recording(u).id
+    c = new_client()
+    login(c, owner)
+    refreshed = []
+    monkeypatch.setattr(db.session, "refresh", lambda *a, **k: refreshed.append(a))
+    assert c.get(f"/status/{rid}").status_code == 200
+    assert refreshed == []
 
 
 def test_full_status_non_owner_denied(owner, other):
@@ -1055,8 +1222,11 @@ def test_audio_download_secure_filename(owner):
         with _db():
             u = db.session.get(User, owner)
             # Title with characters that must be stripped from download_name.
+            # A WAV stored as WAV: the extension matches the stored type (#762).
             rid = make_recording(u, title="My/Bad:Title*?",
-                                 original_filename="orig.wav").id
+                                 original_filename="orig.wav",
+                                 audio_path="local://covrec/audio.wav",
+                                 mime_type="audio/x-wav").id
 
         storage = FakeStorage(delivery=_Delivery(mode="local_file", local_path=path))
         c = new_client()
@@ -1066,7 +1236,8 @@ def test_audio_download_secure_filename(owner):
         assert resp.status_code == 200
         # The endpoint computes a sanitized download_name and passes it to
         # storage.get_audio_delivery; verify the dangerous chars were stripped
-        # and the original-filename extension (.wav) preserved.
+        # and the original-filename extension (.wav), which matches the stored
+        # type, preserved.
         dn = storage.last_delivery_kwargs["download_name"]
         assert "/" not in dn and ":" not in dn and "*" not in dn and "?" not in dn
         assert dn.endswith(".wav")

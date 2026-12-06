@@ -17,11 +17,10 @@ import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -30,14 +29,9 @@ from src.models import User, Recording, Tag, Folder, RecordingTag, ProcessingJob
 from src.models.upload_join import UploadJoinPart
 from src.services import upload_join as uj
 
+from tests.support import LoginClient as _Client, login_client
+
 app.config["WTF_CSRF_ENABLED"] = False
-
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
-
 
 _users = []
 
@@ -69,12 +63,7 @@ def _user():
     return u
 
 
-def _client(user):
-    c = _Client(app, app.response_class)
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-    return c
+_client = partial(login_client, app, client_class=_Client)
 
 
 class _Stored:
@@ -149,6 +138,8 @@ def _group():
 # ------------------------------------------------------------ the join
 
 def test_three_files_become_one_recording_with_the_upload_options(ctx):
+    from src.models import SystemSetting
+    SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
     user = _user()
     tag = Tag(name=f"t_{uuid.uuid4().hex[:6]}", user_id=user.id)
     folder = Folder(name=f"f_{uuid.uuid4().hex[:6]}", user_id=user.id)
@@ -401,6 +392,30 @@ def test_merge_job_joins_parts_and_queues_one_transcription(ctx):
     assert sorted(storage.deleted) == ["local://p0", "local://p1"]
     assert enqueue.call_args.kwargs["job_type"] == "transcribe"
     assert enqueue.call_args.kwargs["params"] == {"language": "fr"}
+
+
+def test_a_rename_while_the_parts_are_joined_is_kept(ctx):
+    """The title is set when the joined recording is created; the merge job
+    leaves a later rename alone."""
+    from src.services import recording_merge
+    user = _user()
+    rec, _parts, params = _claimed_group(user)
+    assert rec.title == "Recording - p0.m4a" and rec.title_source is None
+    rec.title, rec.title_source = "Renamed", "user"
+    db.session.commit()
+
+    def _fake_concat(inputs, output, spans=None):
+        with open(output, "wb") as f:
+            f.write(b"\x00" * 1024)
+
+    with patch("src.services.recording_merge.get_storage_service", return_value=_MergeStorage(ctx)), \
+         patch("src.services.recording_merge._concat_audio", side_effect=_fake_concat), \
+         patch("src.services.recording_merge.job_queue.enqueue", return_value=1):
+        recording_merge.run_merge_job(rec, params)
+
+    db.session.expire_all()
+    rec = db.session.get(Recording, rec.id)
+    assert rec.audio_path and (rec.title, rec.title_source) == ("Renamed", "user")
 
 
 def test_merge_job_refuses_parts_of_another_recording(ctx):

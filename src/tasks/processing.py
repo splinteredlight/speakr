@@ -20,13 +20,15 @@ from flask import current_app
 from src.services.llm_settings import get_temperature
 from src.database import db
 from src.models import Recording, Tag, Event, SystemSetting, RecordingTag, User
+from src.models.recording_status import TRANSCRIPT_STORED_STATUSES, TRANSCRIPTION_ENDED_STATUSES
 from src.services.llm import call_llm_completion, format_api_error_message, TokenBudgetExceeded
-from src.services import llm_config
+from src.services import budget, llm_config
 from src.utils import safe_json_loads
 from src.utils.ffprobe import get_codec_info, is_video_file, is_lossless_audio, FFProbeError, has_audio_stream, probe_rejected_input
 from src.utils.ffmpeg_utils import convert_to_mp3, extract_audio_from_video as ffmpeg_extract_audio, compress_audio, FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError, AUDIO_DECODE_FAILED_MESSAGE
 from src.utils.audio_conversion import convert_if_needed
 from src.utils.error_formatting import sanitize_error_message
+from src.services.recording_outcome import mark_completed, mark_failed
 from src.utils.error_text import log_failure, user_error_text
 from src.utils.transcript_render import resolve_timestamp_template_format
 from src.services.titling import user_title_instructions
@@ -178,8 +180,9 @@ def _fail_without_retry(recording, message):
     queue completes the job without a retry and sends the failure notices
     once (#406, over-budget recordings).
     """
-    recording.status = 'FAILED'
-    recording.error_message = message
+    mark_failed(recording, message)
+    from src.services.reprocessing import clear_deferred_follow_up_summary
+    clear_deferred_follow_up_summary(recording)
     db.session.commit()
     return recording.error_message
 
@@ -286,6 +289,29 @@ def _stop_if_recording_replaced(recording_id, created_at):
         raise RecordingDeletedDuringJob(recording_id)
 
 
+def _check_recording_before_commit(recording_id, created_at):
+    """Flush a job's pending writes, then confirm that its row is still its own.
+
+    The check runs in the transaction that commits the writes, after the
+    flush: the flush holds SQLite's write lock, and on PostgreSQL the lock on
+    the recording row (an UPDATE) or on its key (an INSERT that refers to
+    it). The row can then not be deleted, nor its id given to a new upload,
+    before the commit (#746, #747, #748). A check before the flush leaves
+    that gap open. When the row is gone or reused, the writes are rolled back
+    and RecordingDeletedDuringJob is raised.
+    """
+    from sqlalchemy.orm.exc import StaleDataError
+    try:
+        db.session.flush()
+    except StaleDataError:
+        # The UPDATE matched no row: the recording was deleted.
+        db.session.rollback()
+        raise RecordingDeletedDuringJob(recording_id) from None
+    if _recording_deleted(recording_id, created_at):
+        db.session.rollback()
+        raise RecordingDeletedDuringJob(recording_id)
+
+
 def _end_transaction_before_external_call(*instances):
     """End the open database transaction before a long outside call (#405).
 
@@ -321,7 +347,8 @@ def _connector_specs_log(specs):
     )
 
 
-def finish_processing(recording_id, events_transcript=None, events_summary=None, extract_events=True):
+def finish_processing(recording_id, events_transcript=None, events_summary=None, extract_events=True,
+                      keep_error=False):
     """The last step of every processing path (#412).
 
     Extracts events (when the owner has event extraction on), marks the
@@ -336,6 +363,9 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
 
     extract_events=False leaves out the event extraction, an LLM call: a
     canceled job whose transcript is kept finishes without one.
+
+    keep_error=True keeps the recording's error message, which mark_completed
+    clears otherwise: the summary that failed after the transcript (#583).
     """
     recording = db.session.get(Recording, recording_id)
     if not recording:
@@ -351,8 +381,7 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
         recording = db.session.get(Recording, recording_id)
         if not recording:
             return
-    recording.status = 'COMPLETED'
-    recording.completed_at = datetime.utcnow()
+    mark_completed(recording, keep_error=keep_error)
     db.session.commit()
     try:
         apply_team_tag_auto_shares(recording_id)
@@ -368,6 +397,13 @@ def finish_processing(recording_id, events_transcript=None, events_summary=None,
             queue_inquire_chunks(recording_id)
         except Exception as e:
             current_app.logger.error(f"Could not queue the Inquire chunks for completed recording {recording_id}: {e}")
+    # The summary an edit asked for while the recording was processing.
+    try:
+        from src.services.reprocessing import run_deferred_follow_up_summary
+        run_deferred_follow_up_summary(recording_id)
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Could not queue the deferred summary of recording {recording_id}: {e}")
 
 
 def queue_inquire_chunks(recording_id):
@@ -430,7 +466,7 @@ def _finish_after_post_transcript_failure(recording_id, will_auto_summarize, sum
     try:
         db.session.rollback()
         recording = db.session.get(Recording, recording_id)
-        if recording is None or recording.status in ('COMPLETED', 'SUMMARIZING'):
+        if recording is None or recording.status in TRANSCRIPT_STORED_STATUSES:
             return None
         if will_auto_summarize is None:
             will_auto_summarize = _auto_summary_decision(recording)[0]
@@ -444,9 +480,8 @@ def _finish_after_post_transcript_failure(recording_id, will_auto_summarize, sum
     try:
         db.session.rollback()
         recording = db.session.get(Recording, recording_id)
-        if recording is not None and recording.status not in ('COMPLETED', 'SUMMARIZING'):
-            recording.status = 'COMPLETED'
-            recording.completed_at = datetime.utcnow()
+        if recording is not None and recording.status not in TRANSCRIPT_STORED_STATUSES:
+            mark_completed(recording)
             db.session.commit()
     except Exception as e:
         log_failure(current_app.logger, logging.ERROR,
@@ -456,6 +491,33 @@ def _finish_after_post_transcript_failure(recording_id, will_auto_summarize, sum
         except Exception:
             pass
     return None
+
+
+def transcript_is_stored(recording):
+    """True when the recording holds a transcript with text that is not an error message (#721)."""
+    from src.utils.error_formatting import is_transcription_error
+    transcription = recording.transcription if recording is not None else None
+    if not _has_transcript_content(transcription):
+        return False
+    return not (isinstance(transcription, str) and is_transcription_error(transcription))
+
+
+def finish_stored_transcript(recording_id):
+    """Finish a new upload whose transcript an earlier attempt stored (#721).
+
+    The earlier attempt ended after the transcript was committed, for
+    example when the queue could not commit the job as completed. The
+    recording is finished from the stored transcript without ASR: a
+    recording handed to its summary job (SUMMARIZING) returns SUMMARY_QUEUED
+    as the first attempt did, a COMPLETED one is left as it is, and any
+    other is finished by _finish_after_post_transcript_failure, which queues
+    the summary when one should follow.
+    """
+    from src.services.job_queue import SUMMARY_QUEUED
+    recording = db.session.get(Recording, recording_id)
+    if recording is not None and recording.status == 'SUMMARIZING':
+        return SUMMARY_QUEUED
+    return _finish_after_post_transcript_failure(recording_id, None, None)
 
 
 def generate_title_task(app_context, recording_id, will_auto_summarize=False):
@@ -504,6 +566,7 @@ def generate_title_task(app_context, recording_id, will_auto_summarize=False):
         else:
             current_app.logger.warning(f"Could not generate title for recording {recording_id}")
 
+        _check_recording_before_commit(recording_id, loaded_created_at)
         db.session.commit()
         # Without a summary to follow, the title is the last step: finish here.
         # Otherwise the summary task finishes the recording.
@@ -551,7 +614,8 @@ def resolve_summary_prompt_detail(recording, viewer=None):
         ]
         if tags:
             return "\n\n".join(tag.custom_prompt.strip() for tag in tags), 'tag', tags
-    folder = recording.folder
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
     if owner_view and folder and folder.custom_prompt and folder.custom_prompt.strip():
         return folder.custom_prompt.strip(), 'folder', folder
     if viewer and viewer.summary_prompt and viewer.summary_prompt.strip():
@@ -585,7 +649,8 @@ def resolve_title_instructions(recording, viewer=None):
         if tag_prompts:
             return "\n\n".join(tag_prompts), 'tag'
 
-    folder = recording.folder
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
     if folder and folder.title_prompt and folder.title_prompt.strip():
         return folder.title_prompt.strip(), 'folder'
 
@@ -741,6 +806,10 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
             return
 
         recording.status = 'SUMMARIZING'
+        # This summary reads the transcript after the commit below, edits
+        # included: a summary an edit deferred is not needed after it.
+        from src.services.reprocessing import clear_deferred_follow_up_summary
+        clear_deferred_follow_up_summary(recording)
         summarization_start_time = time.time()
         db.session.commit()
         job_control.current().stage('summarizing')
@@ -858,9 +927,11 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
         if recording.title:
             context_parts.append(f"Recording title: {recording.title}")
 
-        # Add folder information if recording is in a folder
-        if recording.folder:
-            context_parts.append(f"Folder: {recording.folder.name}")
+        # Add folder information if recording is in a folder (while folders are on)
+        from src.services.folder_assign import effective_folder
+        folder = effective_folder(recording)
+        if folder:
+            context_parts.append(f"Folder: {folder.name}")
 
         # Add selected tags information (the owner's view of the tags, #412)
         if recording.owner:
@@ -954,6 +1025,7 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
 
             recording.summary = summary
             recording.set_summary_prompt_used(*used_prompt, used_prompt_user_id)
+            _check_recording_before_commit(recording_id, loaded_created_at)
             db.session.commit()
             current_app.logger.info(f"Summary generated successfully for recording {recording_id}")
 
@@ -990,8 +1062,14 @@ def generate_summary_only_task(app_context, recording_id, custom_prompt_override
             recording.summary = error_msg
             recording.clear_summary_prompt_used()
             if not after_transcription:
-                recording.status = 'FAILED'
-            recording.error_message = sanitize_error_message(error_msg)
+                mark_failed(recording, error_msg)
+            else:
+                # The recording is finished COMPLETED with its transcript;
+                # the error stays visible (#583).
+                recording.error_message = sanitize_error_message(error_msg)
+            # The error of a failed call is not stored on a new upload that
+            # received this id meanwhile.
+            _check_recording_before_commit(recording_id, loaded_created_at)
             db.session.commit()
             # The caller owns the outcome (#583). The job queue marks the job
             # failed (or re-queues a transient error) and sends
@@ -1014,6 +1092,8 @@ def extract_events_from_transcript(recording_id, transcript_text, summary_text):
         recording = db.session.get(Recording, recording_id)
         if not recording or not recording.owner or not recording.owner.extract_events:
             return  # Event extraction not enabled for this user
+        # Tells this recording from a later upload that received its id (#748).
+        loaded_created_at = recording.created_at
 
         current_app.logger.info(f"Extracting events for recording {recording_id}")
 
@@ -1295,12 +1375,22 @@ You must respond with valid JSON format only."""
                 current_app.logger.error(f"Error saving event for recording {recording_id}: {str(e)}")
                 continue
 
+        # The recording may be gone, or its id given to a new upload, by the
+        # time the LLM answers (#748): its events and webhook are dropped.
+        try:
+            _check_recording_before_commit(recording_id, loaded_created_at)
+        except RecordingDeletedDuringJob:
+            current_app.logger.info(
+                f"Recording {recording_id} was deleted during event extraction; its events are dropped")
+            return
         db.session.commit()
 
         # Refresh the recording to ensure events relationship is loaded
         recording = db.session.get(Recording, recording_id)
         if recording:
             db.session.refresh(recording)
+            if recording.created_at != loaded_created_at:
+                recording = None
 
         # Webhook fan-out (#275). Fires only if at least one event was
         # successfully written; receivers care about "there are events
@@ -2054,14 +2144,12 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
             recording.resolved_initial_prompt = initial_prompt or None
             db.session.commit()
 
-            # Check transcription budget before processing
-            can_proceed, usage_pct, budget_msg = transcription_tracker.check_budget(recording.user_id)
-            if not can_proceed:
-                current_app.logger.warning(f"User {recording.user_id} exceeded transcription budget: {budget_msg}")
-                return _fail_without_retry(recording, sanitize_error_message(budget_msg))
-            elif budget_msg:
-                # Log warning but continue
-                current_app.logger.warning(budget_msg)
+            # Refused when the monthly transcription budget is used up
+            # (src/services/budget.py); a warning is logged there.
+            try:
+                budget.enforce_budget(recording.user_id, budget.TRANSCRIPTION)
+            except budget.TranscriptionBudgetExceeded as exceeded:
+                return _fail_without_retry(recording, sanitize_error_message(exceeded.message))
 
             # Handle video extraction (keep existing logic)
             actual_filepath = filepath
@@ -2129,8 +2217,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         current_app.logger.info(f"Video retained (media path unchanged), temp audio extracted: {loggable_path(audio_filepath)}")
                     except Exception as e:
                         current_app.logger.error(f"Failed to extract audio from video: {loggable_error(e, filepath, recording_id=recording_id)}")
-                        recording.status = 'FAILED'
-                        recording.error_message = sanitize_error_message(f"Audio extraction failed: {str(e)}")
+                        mark_failed(recording, f"Audio extraction failed: {str(e)}")
                         db.session.commit()
                         raise
                 else:
@@ -2187,8 +2274,7 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         current_app.logger.info(f"Audio extracted: {loggable_path(audio_filepath)}")
                     except Exception as e:
                         current_app.logger.error(f"Failed to extract audio from video: {loggable_error(e, filepath, recording_id=recording_id)}")
-                        recording.status = 'FAILED'
-                        recording.error_message = sanitize_error_message(f"Audio extraction failed: {str(e)}")
+                        mark_failed(recording, f"Audio extraction failed: {str(e)}")
                         db.session.commit()
                         raise  # Re-raise so job queue marks the job as failed
 
@@ -2522,6 +2608,12 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                 except OSError:
                     pass  # Best effort cleanup
 
+            # The recording may be gone, or its id given to a new upload, by
+            # the time the ASR service answers. Checked here for the single
+            # and the chunked call, before anything of the result, a failure
+            # for an empty one or the usage is stored (#746).
+            _check_recording_before_commit(recording_id, loaded_created_at)
+
             # A transcription that came back empty is a failure, not a finished
             # recording (#406): marked COMPLETED it would pass unnoticed in a
             # batch. Not retried, since silence would come back empty again.
@@ -2735,7 +2827,8 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                         current_app.logger.error(f"Timeout details - configured connector timeout: {connector_timeout}s")
                     else:
                         # Fall back to database/env setting
-                        asr_timeout = SystemSetting.get_setting('asr_timeout_seconds', 1800)
+                        from src.utils import system_settings
+                        asr_timeout = system_settings.get('asr_timeout_seconds')
                         current_app.logger.error(f"Timeout details - configured timeout: {asr_timeout}s")
                 except Exception:
                     pass  # Don't fail the error handling if we can't get timeout info
@@ -2816,7 +2909,7 @@ def transcribe_audio_task(app_context, recording_id, filepath, filename_for_asr,
         recording = db.session.get(Recording, recording_id)
         # SUMMARIZING: the summary was handed to a job of its own (D#663),
         # and this is the time of the transcription job.
-        if recording and recording.status in ['COMPLETED', 'FAILED', 'SUMMARIZING']:
+        if recording and recording.status in TRANSCRIPTION_ENDED_STATUSES:
             end_time = datetime.utcnow()
             recording.processing_time_seconds = (end_time - start_time).total_seconds()
             db.session.commit()
@@ -2879,10 +2972,11 @@ def transcribe_incognito(filepath, original_filename, language=None, min_speaker
         # to any other. The route checks it before the upload is saved; this
         # check covers every other caller.
         if user is not None and getattr(user, 'id', None):
-            can_proceed, _usage_pct, budget_msg = transcription_tracker.check_budget(user.id)
-            if not can_proceed:
+            try:
+                budget.enforce_budget(user.id, budget.TRANSCRIPTION)
+            except budget.TranscriptionBudgetExceeded as exceeded:
                 incognito_log.warning(f"[Incognito] User {user.id} exceeded the transcription budget")
-                result['error'] = budget_msg
+                result['error'] = exceeded.message
                 result['error_code'] = 'transcription_budget_exceeded'
                 return result
 
@@ -3334,14 +3428,12 @@ def translate_transcription_task(app_context, recording_id, user_id=None, target
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_INTERNAL_SHARING": ("enable_internal_sharing", "ENABLE_INTERNAL_SHARING", False),
-    "PREFIX_CACHE_OPTIMIZED_PROMPTS": (
-        "prefix_cache_optimized_prompts", "PREFIX_CACHE_OPTIMIZED_PROMPTS", False),
-    "TEXT_MODEL_CACHE_BREAKPOINTS": (
-        "text_model_cache_breakpoints", "TEXT_MODEL_CACHE_BREAKPOINTS", False),
-    "VIDEO_RETENTION": ("video_retention", "VIDEO_RETENTION", False),
-    "VIDEO_PASSTHROUGH_ASR": ("video_passthrough_asr", "VIDEO_PASSTHROUGH_ASR", False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_INTERNAL_SHARING',
+    'PREFIX_CACHE_OPTIMIZED_PROMPTS',
+    'TEXT_MODEL_CACHE_BREAKPOINTS',
+    'VIDEO_RETENTION',
+    'VIDEO_PASSTHROUGH_ASR',
+)

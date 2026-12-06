@@ -21,17 +21,19 @@ import math
 from datetime import datetime, date, timedelta, timezone
 from functools import wraps
 
-from src.utils.dates import FILTER_DATE_MAX, FILTER_DATE_MIN, to_utc_naive
+from src.services import recording_access
+from src.services.recording_access import has_recording_access, is_owner, owned_condition
+from src.utils.dates import FILTER_DATE_MAX, FILTER_DATE_MIN, MeetingDateError, parse_meeting_date, to_utc_naive
 from src.utils.request_body import (flag_fields, id_args_error, json_body, json_object_body, is_db_id, is_int_list,
                                     parse_flag, str_field)
 
-from flask import Blueprint, jsonify, request, current_app, send_file, redirect
+from flask import Blueprint, jsonify, request, current_app, redirect
 from flask_login import login_required, current_user
 from src.utils.token_auth import public_route, require_scope, token_rate_key
 from src.services import audit
 from src.utils.speaker_labels import (MAX_SPEAKER_NAME_LENGTH, clean_participants, is_generic_speaker_label,
                                       real_speaker_names, speaker_map_name_too_long, speaker_name_too_long)
-from sqlalchemy import func, extract, or_
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.utils import secure_filename
@@ -40,28 +42,28 @@ from src.database import db
 from src.services.recording_state import get_user_archived, set_user_archived
 from src.models import Recording, User, Tag, RecordingTag, Speaker, Event, TranscriptTemplate
 from src.models.processing_job import ProcessingJob
-from src.models.token_usage import TokenUsage
-from src.models.transcription_usage import TranscriptionUsage
-from src.services.token_tracking import TokenTracker
-from src.services.transcription_tracking import transcription_tracker
+from src.models.recording_status import RECORDING_STATUSES, RUNNING_STATUSES, SETTLED_STATUSES, WAITING_STATUSES
+from src.services.budget import site_usage, usage_summary
 from src.file_exporter import format_transcription_with_template
 from src.api.recordings import (
     ingest_uploaded_recording,
 )
 from src.services.storage import get_storage_service
-from src.utils.mime import served_media_mime, sandbox_media_response
+from src.utils.mime import (served_media_mime, recording_media_response,
+                            stale_media_redirect_response)
 from src.utils.token_auth import load_user_from_token_value
 from src.utils.localization import api_error, translate
 from src.utils.error_text import log_failure
 from src.utils.metadata_limits import PARTICIPANTS_MAX_CHARS, metadata_error
 from src.utils.assistant_limits import MAX_QUESTION_CHARS, checked_history, checked_question
 from src.utils.route_errors import unexpected_error_body
+from src.services.recording_deletion import MAX_BATCH_DELETE
+from src.services.reprocessing import MAX_BATCH_REPROCESS
 
 # Create blueprint with /api/v1 prefix
 api_v1_bp = Blueprint('api_v1', __name__, url_prefix='/api/v1')
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 get_user_recording_status = None
 set_user_recording_status = None
 enrich_recording_dict_with_user_status = None
@@ -70,15 +72,11 @@ csrf = None
 limiter = None
 chunking_service = None
 
-# Token tracker instance
-token_tracker = TokenTracker()
-
 
 def init_api_v1_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, get_user_recording_status, set_user_recording_status
+    global get_user_recording_status, set_user_recording_status
     global enrich_recording_dict_with_user_status, bcrypt, csrf, limiter, chunking_service
-    has_recording_access = kwargs.get('has_recording_access')
     get_user_recording_status = kwargs.get('get_user_recording_status')
     set_user_recording_status = kwargs.get('set_user_recording_status')
     enrich_recording_dict_with_user_status = kwargs.get('enrich_recording_dict_with_user_status')
@@ -161,7 +159,7 @@ OPENAPI_SPEC = {
                 "properties": {
                     "id": {"type": "integer"},
                     "title": {"type": "string"},
-                    "status": {"type": "string", "enum": ["PENDING", "PROCESSING", "SUMMARIZING", "COMPLETED", "FAILED"]},
+                    "status": {"type": "string", "enum": list(RECORDING_STATUSES)},
                     "created_at": {"type": "string", "format": "date-time"},
                     "meeting_date": {"type": "string", "format": "date-time"},
                     "file_size": {"type": "integer"},
@@ -278,6 +276,80 @@ OPENAPI_SPEC = {
                                  "description": "Feature flags; a missing key means false"},
                     "models_local": {"type": "boolean"}
                 }
+            },
+            "ExternalRef": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "system": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "url": {"type": "string", "nullable": True},
+                    "label": {"type": "string", "nullable": True},
+                    "created_at": {"type": "string", "format": "date-time"}
+                }
+            },
+            "ExternalRefInput": {
+                "type": "object",
+                "required": ["system", "kind", "ref"],
+                "properties": {
+                    "system": {"type": "string", "pattern": "^[a-z0-9_.-]{1,40}$"},
+                    "kind": {"type": "string", "pattern": "^[a-z0-9_.-]{1,40}$"},
+                    "ref": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "url": {"type": "string", "maxLength": 1000, "pattern": "^[hH][tT][tT][pP][sS]?://\\S+$", "nullable": True},
+                    "label": {"type": "string", "maxLength": 200, "nullable": True}
+                }
+            },
+            "Share": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "share_summary": {"type": "boolean"},
+                    "share_notes": {"type": "boolean"},
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "expires_at": {"type": "string", "format": "date-time", "nullable": True},
+                    "active": {"type": "boolean"},
+                    "share_url": {"type": "string", "description": "Present in list responses"}
+                }
+            },
+            "Webhook": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "user_id": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "allow_http": {"type": "boolean"},
+                    "include_shared": {"type": "boolean"},
+                    "events": {"type": "array", "items": {"type": "string"}},
+                    "enabled": {"type": "boolean"},
+                    "auto_paused": {"type": "boolean"},
+                    "consecutive_failures": {"type": "integer"},
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "updated_at": {"type": "string", "format": "date-time"},
+                    "last_delivery_at": {"type": "string", "format": "date-time", "nullable": True},
+                    "previous_secret_valid_until": {"type": "string", "format": "date-time", "nullable": True},
+                    "secret": {"type": "string",
+                               "description": "Returned only on creation and secret rotation"}
+                }
+            },
+            "WebhookDelivery": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "webhook_id": {"type": "integer"},
+                    "event_id": {"type": "string"},
+                    "event_type": {"type": "string"},
+                    "attempt_count": {"type": "integer"},
+                    "status": {"type": "string"},
+                    "response_status": {"type": "integer", "nullable": True},
+                    "response_body_preview": {"type": "string", "nullable": True},
+                    "error_message": {"type": "string", "nullable": True},
+                    "next_retry_at": {"type": "string", "format": "date-time", "nullable": True},
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "delivered_at": {"type": "string", "format": "date-time", "nullable": True},
+                    "payload": {"type": "string", "description": "Present on the single-delivery endpoint"}
+                }
             }
         }
     },
@@ -389,7 +461,7 @@ OPENAPI_SPEC = {
             "get": {
                 "tags": ["Stats"],
                 "summary": "Get system statistics",
-                "description": "Returns stats compatible with gethomepage.dev widgets",
+                "description": "Returns stats compatible with gethomepage.dev widgets. recordings.pending counts PENDING and QUEUED recordings; recordings.processing counts STITCHING, PROCESSING and SUMMARIZING.",
                 "parameters": [{"name": "scope", "in": "query", "schema": {"type": "string", "enum": ["user", "all"], "default": "user"}, "description": "user=personal stats, all=global (admin only)"}],
                 "responses": {"200": {"description": "Stats object"}}
             }
@@ -409,11 +481,11 @@ OPENAPI_SPEC = {
                 "parameters": [
                     {"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}},
                     {"name": "per_page", "in": "query", "schema": {"type": "integer", "default": 25, "maximum": 100}},
-                    {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["all", "pending", "processing", "completed", "failed"]}},
+                    {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["all", "pending", "processing", "completed", "failed"]}, "description": "pending: PENDING or QUEUED; processing: STITCHING, PROCESSING or SUMMARIZING"},
                     {"name": "sort_by", "in": "query", "schema": {"type": "string", "enum": ["created_at", "meeting_date", "title", "file_size", "status", "updated_at"]}},
                     {"name": "updated_since", "in": "query", "schema": {"type": "string", "format": "date-time"}, "description": "Only recordings changed after this time"},
-                    {"name": "date_from", "in": "query", "schema": {"type": "string"}, "description": "ISO 8601 date or date-time from 1900 to 2100; a bad value is a 400"},
-                    {"name": "date_to", "in": "query", "schema": {"type": "string"}, "description": "ISO 8601 date (that whole day) or date-time from 1900 to 2100; a bad value is a 400"},
+                    {"name": "date_from", "in": "query", "schema": {"type": "string"}, "description": "ISO 8601 date or date-time from 1800 to 2100; a bad value is a 400"},
+                    {"name": "date_to", "in": "query", "schema": {"type": "string"}, "description": "ISO 8601 date (that whole day) or date-time from 1800 to 2100; a bad value is a 400"},
                     {"name": "date_field", "in": "query", "schema": {"type": "string", "enum": ["created_at", "meeting_date"], "default": "created_at"}, "description": "What date_from and date_to filter"},
                     {"name": "scope", "in": "query", "schema": {"type": "string", "enum": ["own", "shared", "all"], "default": "own"}},
                     {"name": "owner_id", "in": "query", "schema": {"type": "integer"}},
@@ -499,7 +571,8 @@ OPENAPI_SPEC = {
             "get": {"tags": ["Audio"], "summary": "Download audio", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}, {"name": "download", "in": "query", "schema": {"type": "boolean"}}], "responses": {"200": {"description": "Audio file"}}}
         },
         "/recordings/{id}/tags": {
-            "post": {"tags": ["Tags"], "summary": "Add tags to recording", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"tag_ids": {"type": "array", "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Tags added"}}}
+            "post": {"tags": ["Tags"], "summary": "Add tags to recording", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"tag_ids": {"type": "array", "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Tags added"}}},
+            "put": {"tags": ["Tags"], "summary": "Set recording tags", "description": "Set the recording's visible tags to exactly tag_ids, in that order. Tags the caller cannot see stay on the recording. An unknown or forbidden tag id refuses the whole request.", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["tag_ids"], "properties": {"tag_ids": {"type": "array", "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Tags replaced"}, "400": {"description": "Invalid or forbidden tag ids"}, "403": {"description": "Permission denied"}, "404": {"description": "Recording not found"}}}
         },
         "/recordings/{id}/tags/{tag_id}": {
             "delete": {"tags": ["Tags"], "summary": "Remove tag from recording", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}, {"name": "tag_id", "in": "path", "required": True, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Tag removed"}}}
@@ -522,15 +595,15 @@ OPENAPI_SPEC = {
                 "summary": "Auto-identify speakers via LLM",
                 "description": "Analyzes transcript context to suggest speaker names. Returns suggestions only - does not modify the recording.",
                 "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
-                "responses": {"200": {"description": "Speaker identification suggestions"}, "400": {"description": "Transcription not available or unsupported format"}}
+                "responses": {"200": {"description": "Speaker identification suggestions"}, "400": {"description": "Transcription not available or unsupported format, or the recording is processing (recording_already_processing)"}}
             }
         },
         "/recordings/batch": {
             "patch": {"tags": ["Batch"], "summary": "Batch update recordings", "description": "Apply the same set of updates to multiple recordings in one call. Supported fields inside `updates`: `is_inbox`, `is_highlighted`, `is_archived`, `add_tag_ids` (array of tag ids to add), `remove_tag_ids` (array of tag ids to remove), `folder_id` (move all to this folder, or null to remove from any folder).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["recording_ids", "updates"], "properties": {"recording_ids": {"type": "array", "items": {"type": "integer"}}, "updates": {"type": "object", "properties": {"is_inbox": {"type": "boolean"}, "is_highlighted": {"type": "boolean"}, "is_archived": {"type": "boolean"}, "add_tag_ids": {"type": "array", "items": {"type": "integer"}}, "remove_tag_ids": {"type": "array", "items": {"type": "integer"}}, "folder_id": {"type": "integer", "nullable": True, "description": "Target folder id, or null to remove all selected recordings from their folders. Caller must have access."}}}}}}}}, "responses": {"200": {"description": "Batch results"}, "403": {"description": "No access to target folder"}, "404": {"description": "Target folder not found"}}},
-            "delete": {"tags": ["Batch"], "summary": "Batch delete recordings", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["recording_ids"], "properties": {"recording_ids": {"type": "array", "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Batch results"}}}
+            "delete": {"tags": ["Batch"], "summary": "Batch delete recordings", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["recording_ids"], "properties": {"recording_ids": {"type": "array", "maxItems": MAX_BATCH_DELETE, "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Batch results"}, "400": {"description": f"More than {MAX_BATCH_DELETE} recordings (bulk_delete_limit)"}}}
         },
         "/recordings/batch/transcribe": {
-            "post": {"tags": ["Batch"], "summary": "Batch queue transcriptions", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["recording_ids"], "properties": {"recording_ids": {"type": "array", "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Batch results"}}}
+            "post": {"tags": ["Batch"], "summary": "Batch queue transcriptions", "description": f"At most {MAX_BATCH_REPROCESS} recordings per request. Each recording needs edit access and must not be processing or waiting to be processed.", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["recording_ids"], "properties": {"recording_ids": {"type": "array", "maxItems": MAX_BATCH_REPROCESS, "items": {"type": "integer"}}}}}}}, "responses": {"200": {"description": "Batch results; a refused recording has success false and its code"}, "400": {"description": f"More than {MAX_BATCH_REPROCESS} recordings (bulk_reprocess_limit)"}}}
         },
         "/recordings/upload": {
             "post": {
@@ -628,6 +701,7 @@ OPENAPI_SPEC = {
         "/folders/{id}": {
             "get": {"tags": ["Folders"], "summary": "Get folder", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Folder", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Folder"}}}}}},
             "patch": {"tags": ["Folders"], "summary": "Update folder", "description": "Also accepted as PUT. After a change of group_id, auto_share_on_apply or share_with_group_lead, the recordings in the folder are shared as the new values say, as in the web app. A change that creates shares requires the share scope.", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "color": {"type": "string"}, "parent_id": {"type": "integer", "nullable": True}, "group_id": {"type": "integer", "nullable": True, "description": "Group of the folder; null for a personal folder. Only an admin of the new group can set it; a folder with subfolders keeps its group."}, "auto_share_on_apply": {"type": "boolean", "description": "Group folders only: share the recordings in the folder with every group member"}, "share_with_group_lead": {"type": "boolean", "description": "Group folders only: share the recordings in the folder with the group admins"}, "custom_prompt": {"type": "string"}, "title_prompt": {"type": "string"}, "default_language": {"type": "string"}, "default_min_speakers": {"type": "integer"}, "default_max_speakers": {"type": "integer"}, "default_hotwords": {"type": "string"}, "default_initial_prompt": {"type": "string"}, "default_transcription_model": {"type": "string"}, "retention_days": {"type": "integer"}}}}}}, "responses": {"200": {"description": "Folder updated"}}},
+            "put": {"tags": ["Folders"], "summary": "Update folder (PUT alias)", "description": "Same as PATCH /folders/{id}.", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "color": {"type": "string"}, "parent_id": {"type": "integer", "nullable": True}, "group_id": {"type": "integer", "nullable": True}, "auto_share_on_apply": {"type": "boolean"}, "share_with_group_lead": {"type": "boolean"}, "custom_prompt": {"type": "string"}, "title_prompt": {"type": "string"}, "default_language": {"type": "string"}, "default_min_speakers": {"type": "integer"}, "default_max_speakers": {"type": "integer"}, "default_hotwords": {"type": "string"}, "default_initial_prompt": {"type": "string"}, "default_transcription_model": {"type": "string"}, "retention_days": {"type": "integer"}}}}}}, "responses": {"200": {"description": "Folder updated"}}},
             "delete": {"tags": ["Folders"], "summary": "Delete folder", "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}], "responses": {"200": {"description": "Folder deleted"}}}
         },
         "/transcription": {
@@ -693,6 +767,308 @@ OPENAPI_SPEC = {
                 "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["enabled"], "properties": {"enabled": {"type": "boolean"}}}}}},
                 "responses": {"200": {"description": "Setting updated"}}
             }
+        },
+        "/recordings/{id}/external-refs": {
+            "get": {
+                "tags": ["Recordings"],
+                "summary": "List your external references on a recording",
+                "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "200": {"description": "External references", "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {"external_refs": {"type": "array", "items": {"$ref": "#/components/schemas/ExternalRef"}}}}}}},
+                    "404": {"description": "Recording not found"}
+                }
+            },
+            "post": {
+                "tags": ["Recordings"],
+                "summary": "Add an external reference",
+                "description": "Adds one reference. An existing reference with the same system, kind and ref is returned with 200.",
+                "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExternalRefInput"}}}},
+                "responses": {
+                    "200": {"description": "Existing reference returned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExternalRef"}}}},
+                    "201": {"description": "Reference created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExternalRef"}}}},
+                    "400": {"description": "Invalid reference"},
+                    "403": {"description": "Permission denied"},
+                    "404": {"description": "Recording not found"},
+                    "409": {"description": "Reference limit reached"}
+                }
+            },
+            "put": {
+                "tags": ["Recordings"],
+                "summary": "Replace your external references for one system",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "system", "in": "query", "required": True, "schema": {"type": "string"}}
+                ],
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["external_refs"],
+                    "properties": {"external_refs": {"type": "array", "items": {"$ref": "#/components/schemas/ExternalRefInput"}}}}}}},
+                "responses": {
+                    "200": {"description": "References replaced", "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {"external_refs": {"type": "array", "items": {"$ref": "#/components/schemas/ExternalRef"}}}}}}},
+                    "400": {"description": "Invalid reference or system"},
+                    "403": {"description": "Permission denied"},
+                    "404": {"description": "Recording not found"},
+                    "409": {"description": "Reference limit reached"}
+                }
+            }
+        },
+        "/recordings/{id}/external-refs/{ref_id}": {
+            "delete": {
+                "tags": ["Recordings"],
+                "summary": "Delete an external reference",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "ref_id", "in": "path", "required": True, "schema": {"type": "integer"}}
+                ],
+                "responses": {
+                    "204": {"description": "Reference deleted"},
+                    "403": {"description": "Permission denied"},
+                    "404": {"description": "Recording or reference not found"}
+                }
+            }
+        },
+        "/recordings/{id}/share": {
+            "post": {
+                "tags": ["Shares"],
+                "summary": "Create or reuse a public share link",
+                "description": "Only the recording's owner can create a link. Without force_new, the newest link is reused. expires_in_days applies only when a new link is created.",
+                "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object",
+                    "properties": {
+                        "share_summary": {"type": "boolean", "default": True},
+                        "share_notes": {"type": "boolean", "default": False},
+                        "force_new": {"type": "boolean", "default": False},
+                        "update_existing": {"type": "boolean", "default": False},
+                        "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650, "nullable": True}
+                    }}}}},
+                "responses": {
+                    "200": {"description": "Existing link returned"},
+                    "201": {"description": "Link created"},
+                    "400": {"description": "Invalid flag or expiration"},
+                    "403": {"description": "Public sharing disabled, not permitted, or HTTPS required"},
+                    "404": {"description": "Recording not found"}
+                }
+            }
+        },
+        "/recordings/{id}/shares": {
+            "get": {
+                "tags": ["Shares"],
+                "summary": "List your public share links of a recording",
+                "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "200": {"description": "Share links", "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {"shares": {"type": "array", "items": {"$ref": "#/components/schemas/Share"}}}}}}},
+                    "404": {"description": "Recording not found"}
+                }
+            }
+        },
+        "/shares/{share_id}": {
+            "delete": {
+                "tags": ["Shares"],
+                "summary": "Revoke a public share link",
+                "parameters": [{"name": "share_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "204": {"description": "Share link revoked"},
+                    "404": {"description": "Share link not found"}
+                }
+            }
+        },
+        "/recordings/{id}/regenerate_title": {
+            "post": {
+                "tags": ["Processing"],
+                "summary": "Regenerate the automatic title",
+                "description": "Uses the stored transcript and the same title step as processing. Requires edit access.",
+                "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "200": {"description": "Title regenerated", "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {
+                            "success": {"type": "boolean"},
+                            "title": {"type": "string"},
+                            "recording": {"$ref": "#/components/schemas/Recording"}
+                        }}}}},
+                    "400": {"description": "No usable transcript for a title, or the recording is processing (recording_already_processing)"},
+                    "403": {"description": "Permission denied"},
+                    "404": {"description": "Recording not found"},
+                    "500": {"description": "Title generation failed"},
+                    "503": {"description": "Text model not configured"}
+                }
+            }
+        },
+        "/inquire": {
+            "post": {
+                "tags": ["Inquire"],
+                "summary": "Ask a question across recordings",
+                "description": "Uses semantic search and, when enabled, the Inquire agent.",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["question"],
+                    "properties": {
+                        "question": {"type": "string", "maxLength": 10000},
+                        "filters": {"type": "object"},
+                        "scope": {"type": "string", "enum": ["own", "shared", "all"], "default": "own"},
+                        "mode": {"type": "string", "enum": ["rag", "agent", "auto"], "default": "auto"},
+                        "stream": {"type": "boolean", "default": False},
+                        "history": {"type": "array", "items": {"type": "object"}}
+                    }}}}},
+                "responses": {
+                    "200": {"description": "Answer or server-sent event stream", "content": {
+                        "application/json": {"schema": {"type": "object"}},
+                        "text/event-stream": {"schema": {"type": "string"}}}},
+                    "400": {"description": "Invalid question, filters or mode"},
+                    "403": {"description": "Inquire or the agent is disabled"},
+                    "502": {"description": "Inquire failed, for example when no chat model is configured"}
+                }
+            }
+        },
+        "/webhooks": {
+            "get": {
+                "tags": ["Webhooks"],
+                "summary": "List webhooks",
+                "responses": {"200": {"description": "Webhooks and subscription metadata", "content": {"application/json": {"schema": {
+                    "type": "object",
+                    "properties": {
+                        "webhooks": {"type": "array", "items": {"$ref": "#/components/schemas/Webhook"}},
+                        "event_types": {"type": "array", "items": {"type": "string"}},
+                        "max_per_user": {"type": "integer"}
+                    }}}}}}
+            },
+            "post": {
+                "tags": ["Webhooks"],
+                "summary": "Create a webhook",
+                "description": "The signing secret is returned once in this response.",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["name", "url", "events"],
+                    "properties": {
+                        "name": {"type": "string", "maxLength": 100},
+                        "url": {"type": "string", "maxLength": 500},
+                        "events": {"type": "array", "items": {"type": "string"}},
+                        "allow_http": {"type": "boolean", "default": False},
+                        "enabled": {"type": "boolean", "default": True},
+                        "include_shared": {"type": "boolean", "default": False}
+                    }}}}},
+                "responses": {
+                    "201": {"description": "Webhook created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Webhook"}}}},
+                    "400": {"description": "Invalid name, URL or event list"},
+                    "409": {"description": "Webhook limit reached"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}": {
+            "get": {
+                "tags": ["Webhooks"],
+                "summary": "Get a webhook",
+                "parameters": [{"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "200": {"description": "Webhook", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Webhook"}}}},
+                    "404": {"description": "Webhook not found"}
+                }
+            },
+            "patch": {
+                "tags": ["Webhooks"],
+                "summary": "Update a webhook",
+                "parameters": [{"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "maxLength": 100},
+                        "url": {"type": "string", "maxLength": 500},
+                        "events": {"type": "array", "items": {"type": "string"}},
+                        "allow_http": {"type": "boolean"},
+                        "enabled": {"type": "boolean"},
+                        "include_shared": {"type": "boolean"}
+                    }}}}},
+                "responses": {
+                    "200": {"description": "Webhook updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Webhook"}}}},
+                    "400": {"description": "Invalid field"},
+                    "404": {"description": "Webhook not found"}
+                }
+            },
+            "delete": {
+                "tags": ["Webhooks"],
+                "summary": "Delete a webhook",
+                "parameters": [{"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "204": {"description": "Webhook deleted"},
+                    "404": {"description": "Webhook not found"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}/rotate-secret": {
+            "post": {
+                "tags": ["Webhooks"],
+                "summary": "Rotate a webhook signing secret",
+                "description": "The new secret is returned once. The previous secret stays valid for the configured grace period.",
+                "parameters": [{"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "200": {"description": "Secret rotated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Webhook"}}}},
+                    "404": {"description": "Webhook not found"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}/test": {
+            "post": {
+                "tags": ["Webhooks"],
+                "summary": "Queue a test delivery",
+                "parameters": [{"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                "responses": {
+                    "202": {"description": "Test delivery queued", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WebhookDelivery"}}}},
+                    "404": {"description": "Webhook not found"},
+                    "409": {"description": "Webhook disabled"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}/deliveries": {
+            "get": {
+                "tags": ["Webhooks"],
+                "summary": "List recent deliveries",
+                "parameters": [
+                    {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200}}
+                ],
+                "responses": {
+                    "200": {"description": "Recent deliveries", "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {
+                            "deliveries": {"type": "array", "items": {"$ref": "#/components/schemas/WebhookDelivery"}},
+                            "limit": {"type": "integer"}
+                        }}}}},
+                    "404": {"description": "Webhook not found"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}/deliveries/{delivery_id}": {
+            "get": {
+                "tags": ["Webhooks"],
+                "summary": "Get a delivery with its payload",
+                "parameters": [
+                    {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "delivery_id", "in": "path", "required": True, "schema": {"type": "integer"}}
+                ],
+                "responses": {
+                    "200": {"description": "Delivery", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WebhookDelivery"}}}},
+                    "404": {"description": "Webhook or delivery not found"}
+                }
+            }
+        },
+        "/webhooks/{webhook_id}/deliveries/{delivery_id}/replay": {
+            "post": {
+                "tags": ["Webhooks"],
+                "summary": "Replay a delivery",
+                "parameters": [
+                    {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "delivery_id", "in": "path", "required": True, "schema": {"type": "integer"}}
+                ],
+                "responses": {
+                    "202": {"description": "Replay queued", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WebhookDelivery"}}}},
+                    "404": {"description": "Webhook or delivery not found"}
+                }
+            }
         }
     },
     "tags": [
@@ -708,6 +1084,9 @@ OPENAPI_SPEC = {
         {"name": "Speakers", "description": "Speaker management"},
         {"name": "Batch", "description": "Batch operations"},
         {"name": "Settings", "description": "User settings"},
+        {"name": "Shares", "description": "Public share links"},
+        {"name": "Webhooks", "description": "Webhook endpoints and deliveries"},
+        {"name": "Inquire", "description": "Semantic search across recordings"},
         {"name": "Tokens", "description": "Token introspection and instance capabilities"}
     ]
 }
@@ -858,6 +1237,7 @@ def get_stats():
     Returns JSON compatible with gethomepage.dev custom API widget:
     {
         "recordings": {"total": N, "completed": N, "processing": N, "pending": N, "failed": N},
+            (pending: PENDING or QUEUED; processing: STITCHING, PROCESSING or SUMMARIZING)
         "storage": {"used_bytes": N, "used_human": "X.X GB"},
         "queue": {"jobs_queued": N, "jobs_processing": N},
         "tokens": {"used_this_month": N, "budget": N, "percentage": N},
@@ -873,7 +1253,7 @@ def get_stats():
 
     # Build query filters based on scope
     if scope == 'user':
-        recording_filter = Recording.user_id == current_user.id
+        recording_filter = owned_condition(current_user)
         job_filter = ProcessingJob.user_id == current_user.id
         user_id_for_tokens = current_user.id
     else:
@@ -886,9 +1266,9 @@ def get_stats():
     completed = Recording.query.filter(recording_filter, Recording.status == 'COMPLETED').count()
     processing = Recording.query.filter(
         recording_filter,
-        Recording.status.in_(['PROCESSING', 'SUMMARIZING'])
+        Recording.status.in_(RUNNING_STATUSES)
     ).count()
-    pending = Recording.query.filter(recording_filter, Recording.status == 'PENDING').count()
+    pending = Recording.query.filter(recording_filter, Recording.status.in_(WAITING_STATUSES)).count()
     failed = Recording.query.filter(recording_filter, Recording.status == 'FAILED').count()
 
     # Storage calculation. Exclude recordings whose audio was removed by
@@ -908,71 +1288,34 @@ def get_stats():
         ProcessingJob.status == 'processing'
     ).count()
 
-    # Token usage
-    tokens_data = {}
+    # Token and transcription usage this month (src/services/budget.py)
     if user_id_for_tokens:
-        # Single user stats
-        monthly_usage = token_tracker.get_monthly_usage(user_id_for_tokens)
-        user = db.session.get(User, user_id_for_tokens)
-        budget = user.monthly_token_budget if user else None
-
+        summary = usage_summary(db.session.get(User, user_id_for_tokens))
+        tokens, transcription = summary['tokens'], summary['transcription']
         tokens_data = {
-            'used_this_month': monthly_usage,
-            'budget': budget,
-            'percentage': round((monthly_usage / budget * 100), 1) if budget else None
+            'used_this_month': tokens['used'],
+            'budget': tokens['limit'],
+            'percentage': tokens['percentage'],
+        }
+        transcription_data = {
+            'used_this_month_seconds': transcription['used'],
+            'used_this_month_minutes': transcription['used_minutes'],
+            'budget_seconds': transcription['limit'],
+            'budget_minutes': transcription['limit_minutes'],
+            'percentage': transcription['percentage'],
+            'estimated_cost': round(transcription['cost'], 4),
         }
     else:
-        # Aggregate all users (admin scope)
-        current_year = date.today().year
-        current_month = date.today().month
-        total_usage = db.session.query(func.sum(TokenUsage.total_tokens)).filter(
-            extract('year', TokenUsage.date) == current_year,
-            extract('month', TokenUsage.date) == current_month
-        ).scalar() or 0
-
-        tokens_data = {
-            'used_this_month': total_usage,
-            'budget': None,
-            'percentage': None
-        }
-
-    # Transcription usage
-    transcription_data = {}
-    if user_id_for_tokens:
-        # Single user stats
-        monthly_transcription = transcription_tracker.get_monthly_usage(user_id_for_tokens)
-        monthly_cost = transcription_tracker.get_monthly_cost(user_id_for_tokens)
-        user = db.session.get(User, user_id_for_tokens)
-        transcription_budget = user.monthly_transcription_budget if user else None
-
+        # Every user (admin scope): totals, no budget
+        site = site_usage()
+        tokens_data = {'used_this_month': site['tokens'], 'budget': None, 'percentage': None}
         transcription_data = {
-            'used_this_month_seconds': monthly_transcription,
-            'used_this_month_minutes': monthly_transcription // 60,
-            'budget_seconds': transcription_budget,
-            'budget_minutes': transcription_budget // 60 if transcription_budget else None,
-            'percentage': round((monthly_transcription / transcription_budget * 100), 1) if transcription_budget else None,
-            'estimated_cost': round(monthly_cost, 4)
-        }
-    else:
-        # Aggregate all users (admin scope)
-        current_year = date.today().year
-        current_month = date.today().month
-        total_seconds = db.session.query(func.sum(TranscriptionUsage.audio_duration_seconds)).filter(
-            extract('year', TranscriptionUsage.date) == current_year,
-            extract('month', TranscriptionUsage.date) == current_month
-        ).scalar() or 0
-        total_cost = db.session.query(func.sum(TranscriptionUsage.estimated_cost)).filter(
-            extract('year', TranscriptionUsage.date) == current_year,
-            extract('month', TranscriptionUsage.date) == current_month
-        ).scalar() or 0
-
-        transcription_data = {
-            'used_this_month_seconds': total_seconds,
-            'used_this_month_minutes': total_seconds // 60,
+            'used_this_month_seconds': site['seconds'],
+            'used_this_month_minutes': site['seconds'] // 60,
             'budget_seconds': None,
             'budget_minutes': None,
             'percentage': None,
-            'estimated_cost': round(total_cost, 4)
+            'estimated_cost': round(site['transcription_cost'], 4),
         }
 
     # Recent activity
@@ -1233,8 +1576,8 @@ def get_capabilities():
     """Feature discovery for API clients; read this instead of the version string."""
     from src.config.version import get_version
     features = dict(CAPABILITY_FEATURES)
-    from src.models import SystemSetting
-    features['internal_sharing'] = bool(SystemSetting.get_setting('enable_internal_sharing', os.environ.get('ENABLE_INTERNAL_SHARING', 'false').lower() == 'true'))
+    from src.utils import system_settings
+    features['internal_sharing'] = bool(system_settings.get('enable_internal_sharing'))
     from src.services.public_shares import public_sharing_enabled, user_can_share_publicly
     features['public_sharing'] = public_sharing_enabled()
     features['can_share_publicly'] = user_can_share_publicly(current_user, features['public_sharing'])
@@ -1442,11 +1785,12 @@ def list_recordings():
     Query params:
         page: Page number (default: 1)
         per_page: Items per page (default: 25, max: 100)
-        status: Filter by status (pending, processing, completed, failed, all)
+        status: Filter by status (pending, processing, completed, failed, all);
+            pending is PENDING or QUEUED, processing is STITCHING, PROCESSING or SUMMARIZING
         sort_by: Sort field (created_at, meeting_date, title, file_size, status)
         sort_order: asc or desc (default: desc)
-        date_from: Filter from date (ISO format, 1900 to 2100; else 400)
-        date_to: Filter to date (ISO format, 1900 to 2100; else 400)
+        date_from: Filter from date (ISO format, 1800 to 2100; else 400)
+        date_to: Filter to date (ISO format, 1800 to 2100; else 400)
         tag_id: Filter by tag ID
         q: Search query (title, participants)
         inbox: Filter by inbox status (true/false)
@@ -1510,9 +1854,9 @@ def list_recordings():
 
     # Status filter
     if status_filter == 'pending':
-        query = query.filter(Recording.status == 'PENDING')
+        query = query.filter(Recording.status.in_(WAITING_STATUSES))
     elif status_filter == 'processing':
-        query = query.filter(Recording.status.in_(['PROCESSING', 'SUMMARIZING']))
+        query = query.filter(Recording.status.in_(RUNNING_STATUSES))
     elif status_filter == 'completed':
         query = query.filter(Recording.status == 'COMPLETED')
     elif status_filter == 'failed':
@@ -1523,7 +1867,7 @@ def list_recordings():
     # Aware values are converted to the naive-UTC storage convention; a bare
     # date_to includes that whole day (#412 B8).
     from src.utils.dates import to_utc_naive
-    # A value that is not an ISO 8601 date or date-time from 1900 to 2100 is
+    # A value that is not an ISO 8601 date or date-time from 1800 to 2100 is
     # refused, as updated_since is, not dropped (#631).
     date_column = Recording.meeting_date if date_field == 'meeting_date' else Recording.created_at
     bounds = {}
@@ -1776,8 +2120,16 @@ def search_recordings_v1():
                                                          limit=limit, page=page, **filters)
     except search_v1.SearchError as e:
         return jsonify({'error': str(e), 'code': e.code}), e.status
-    return jsonify({'query': q, 'mode_used': 'semantic' if use_semantic else 'keyword',
-                    'results': results, 'page': page if not use_semantic else 1, 'has_more': has_more})
+    body = {'query': q, 'mode_used': 'semantic' if use_semantic else 'keyword',
+            'results': results, 'page': page if not use_semantic else 1, 'has_more': has_more}
+    if use_semantic:
+        # The embeddings were unavailable and a keyword search was run instead (#723).
+        from src.services.embeddings import SEARCH_MODE_KEYWORD, search_mode_of
+        search_mode, reason = search_mode_of(results)
+        if search_mode == SEARCH_MODE_KEYWORD:
+            body['mode_used'] = 'keyword'
+            body['degraded_reason'] = reason
+    return jsonify(body)
 
 
 def _ref_recording(recording_id, require_edit):
@@ -1872,9 +2224,13 @@ def create_public_share(recording_id):
         return jsonify({'error': translate('server.apiError.public_link_not_permitted'), 'code': 'not_permitted'}), 403
     if not link_is_https():
         return jsonify({'error': translate('server.apiError.public_link_https_required'), 'code': 'https_required'}), 403
-    recording = db.session.get(Recording, recording_id)
-    if not recording or recording.user_id != current_user.id:
+    # Public links are the owner's: 404 for a recording the caller cannot
+    # see, 403 for one shared with the caller (recording_access)
+    recording, refused = recording_access.find(recording_id, current_user, recording_access.OWN)
+    if refused == recording_access.NOT_FOUND:
         return jsonify({'error': translate('server.apiError.recording_not_found'), 'code': 'not_found'}), 404
+    if refused:
+        return jsonify(api_error('permission_denied')), 403
     data, body_error = json_object_body(optional=True)
     if body_error:
         return body_error
@@ -1907,9 +2263,13 @@ def list_public_shares(recording_id):
     """Your public links of a recording."""
     from src.models import Share
     from src.services.public_shares import public_url, share_dict
-    recording = db.session.get(Recording, recording_id)
-    if not recording or recording.user_id != current_user.id:
+    # Public links are the owner's: 404 for a recording the caller cannot
+    # see, 403 for one shared with the caller (recording_access)
+    recording, refused = recording_access.find(recording_id, current_user, recording_access.OWN)
+    if refused == recording_access.NOT_FOUND:
         return jsonify({'error': translate('server.apiError.recording_not_found'), 'code': 'not_found'}), 404
+    if refused:
+        return jsonify(api_error('permission_denied')), 403
     shares = (Share.query.filter_by(recording_id=recording.id, user_id=current_user.id)
               .order_by(Share.created_at.desc()).all())
     return jsonify({'shares': [dict(share_dict(s), share_url=public_url(s.public_id)) for s in shares]})
@@ -2003,11 +2363,7 @@ def get_recording(recording_id):
     include_fields = [f.strip() for f in include.split(',')]
     format_type = request.args.get('format', 'full')
 
-    share = None
-    if recording.user_id != current_user.id:
-        from src.models import InternalShare
-        share = InternalShare.query.filter_by(
-            recording_id=recording.id, shared_with_user_id=current_user.id).first()
+    share = recording_access.share_of(recording, current_user)
     folder = visible_folder(recording, current_user.id, share)
     caller_inbox, caller_highlighted = get_user_recording_status(recording, current_user)
 
@@ -2145,6 +2501,7 @@ def get_transcript(recording_id):
         })
 
     elif format_type in ['srt', 'vtt']:
+        from src.utils.transcript_render import subtitle_cue_text, subtitle_voice
         try:
             segments = json.loads(source)
             lines = []
@@ -2174,8 +2531,10 @@ def get_transcript(recording_id):
                 else:
                     lines.append(f"{fmt_time(start)} --> {fmt_time(end)}")
 
+                # One cue per segment, whatever the text holds (#750)
+                text = subtitle_cue_text(text, format_type)
                 if speaker:
-                    lines.append(f"<v {speaker}>{text}")
+                    lines.append(f"<v {subtitle_voice(speaker, format_type)}>{text}")
                 else:
                     lines.append(text)
                 lines.append('')
@@ -2231,6 +2590,24 @@ def get_notes(recording_id):
 # Recording Update Operations
 # =============================================================================
 
+# The per-user values of a recording. Each user has their own (the owner's
+# on the recording, a recipient's on their SharedRecordingState row), so a
+# recipient with view access sets their own, as in the web app and the v1
+# notes PUT. The single and the batch PATCH read this one definition.
+PER_USER_FLAGS = ('is_inbox', 'is_highlighted', 'is_archived')
+PER_USER_FIELDS = PER_USER_FLAGS + ('notes',)
+
+
+def needs_edit_access(keys, view_keys=()):
+    """Whether a PATCH naming keys needs edit access to the recording.
+
+    The per-user fields need view access only, and so do view_keys (the
+    batch PATCH's tag changes, which follow the rules of the single add and
+    remove); any other key needs edit access.
+    """
+    return any(key not in PER_USER_FIELDS and key not in view_keys for key in keys)
+
+
 @api_v1_bp.route('/recordings/<int:recording_id>', methods=['PATCH'])
 @require_scope('write')
 @login_required
@@ -2255,9 +2632,6 @@ def update_recording(recording_id):
     if not recording or not has_recording_access(recording, current_user):
         return jsonify(api_error('recording_not_found')), 404
 
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
-
     data, body_error = json_body()
     if body_error:
         return body_error
@@ -2265,6 +2639,11 @@ def update_recording(recording_id):
         return jsonify(api_error('no_data_provided')), 400
     if not isinstance(data, dict):
         return jsonify(api_error('body_must_be_object')), 400
+
+    # The per-user fields need view access only; any other field needs edit
+    # access (needs_edit_access, the rule of the batch PATCH too)
+    if needs_edit_access(data) and not has_recording_access(recording, current_user, require_edit=True):
+        return jsonify(api_error('permission_denied')), 403
 
     # `keep_audio_only` is set at upload time and dictates whether the
     # processing pipeline retained the video stream. Allowing PATCH to
@@ -2288,9 +2667,17 @@ def update_recording(recording_id):
         return jsonify(api_error('invalid_folder_id')), 400
     # true/false, "true"/"false" or 0/1; anything else is refused before
     # the first change, never cast with bool() (#665, #674)
-    flags, flag_error = flag_fields(data, ('is_inbox', 'is_highlighted', 'is_archived'))
+    flags, flag_error = flag_fields(data, PER_USER_FLAGS)
     if flag_error:
         return flag_error
+    # The date is read as on every path (src/utils/dates.py), and a value
+    # that is not one is refused before the first change
+    meeting_date = None
+    if 'meeting_date' in data:
+        try:
+            meeting_date = parse_meeting_date(data['meeting_date'])
+        except MeetingDateError:
+            return jsonify(api_error('invalid_meeting_date')), 400
 
     # Update fields if provided
     if 'title' in data:
@@ -2308,15 +2695,7 @@ def update_recording(recording_id):
         if not (data['summary'] or '').strip():
             recording.clear_summary_prompt_used()
     if 'meeting_date' in data:
-        try:
-            if data['meeting_date']:
-                # meeting_date is stored as naive UTC (like created_at): convert
-                # zone-aware input to UTC before storing
-                recording.meeting_date = to_utc_naive(datetime.fromisoformat(data['meeting_date'].replace('Z', '+00:00')))
-            else:
-                recording.meeting_date = None
-        except (ValueError, TypeError, AttributeError):
-            return jsonify(api_error('invalid_meeting_date')), 400
+        recording.meeting_date = meeting_date
     if 'is_inbox' in flags or 'is_highlighted' in flags:
         # Inbox and star are per user: a shared editor sets their own (#599)
         set_user_recording_status(
@@ -2329,33 +2708,40 @@ def update_recording(recording_id):
         # themselves only (#394).
         set_user_archived(recording, current_user, flags['is_archived'], commit=False)
     if 'folder_id' in data:
+        from src.services.folder_assign import (assign_folder, folder_assign_error,
+                                                folders_disabled_refusal, share_refusal)
+        # A move into a folder needs folders on, as on the web; taking the
+        # recording out of its folder does not
         new_folder_id = data['folder_id']
-        if new_folder_id is None:
-            recording.folder_id = None
-            from src.services.auto_shares import drop_stale_auto_shares
-            drop_stale_auto_shares(recording_ids=[recording.id])
-        else:
+        target = None
+        if new_folder_id is not None:
+            refusal = folders_disabled_refusal()
+            if refusal is not None:
+                db.session.rollback()
+                return refusal
             from src.models.organization import Folder
             target = db.session.get(Folder, new_folder_id)
             if not target:
                 return jsonify(api_error('folder_id_not_found', folderId=new_folder_id)), 404
-            from src.api.folders import apply_group_folder_shares, folder_assign_error
             error_key = folder_assign_error(recording, target, current_user, 'target_folder_access_denied')
             if error_key:
                 return jsonify(api_error(error_key)), 403
-            recording.folder_id = new_folder_id
-            apply_group_folder_shares(recording, target)
-            from src.services.auto_shares import drop_stale_auto_shares
-            drop_stale_auto_shares(recording_ids=[recording.id])
+        # A move that shares the recording needs the share scope on a scoped
+        # token, as tagging does; a refusal leaves every field as it was.
+        refusal = share_refusal(assign_folder(recording, target))
+        if refusal is not None:
+            db.session.rollback()
+            return refusal
 
     # The notes of a recipient are personal notes, not an edit of the recording.
     audit.edited(recording, [f for f in ('title', 'participants', 'summary', 'meeting_date') if f in data]
-                 + (['notes'] if 'notes' in data and recording.user_id == current_user.id else []))
+                 + (['notes'] if 'notes' in data and is_owner(recording, current_user) else []))
     db.session.commit()
 
     # recording.updated goes out from the change listener after the commit
     # (src/services/recording_changes.py), the same for every write path.
 
+    from src.services.folder_assign import folders_enabled
     caller_inbox, caller_highlighted = get_user_recording_status(recording, current_user)
     return jsonify({
         'success': True,
@@ -2369,7 +2755,8 @@ def update_recording(recording_id):
             'is_inbox': caller_inbox,
             'is_highlighted': caller_highlighted,
             'is_archived': get_user_archived(recording, current_user),
-            'folder_id': recording.folder_id,
+            # Hidden while folders are off, as on the detail route
+            'folder_id': recording.folder_id if folders_enabled() else None,
             'updated_at': _updated_at_z(recording),
         }
     })
@@ -2398,7 +2785,7 @@ def replace_notes(recording_id):
 
     from src.services.recording_state import set_user_notes
     set_user_notes(recording, current_user, data['notes'])
-    if recording.user_id == current_user.id:
+    if is_owner(recording, current_user):
         audit.edited(recording, ['notes'])
     db.session.commit()
 
@@ -2445,19 +2832,15 @@ def replace_summary(recording_id):
 @login_required
 @audit.emits('recording.deleted')
 def delete_recording(recording_id):
-    """Delete a recording."""
-    recording = db.session.get(Recording, recording_id)
-    if not recording or not has_recording_access(recording, current_user):
+    """Delete a recording: the owner's own, or any recording for an admin."""
+    from src.services.recording_deletion import NOT_OWNER, deletable_recording, delete_refusal
+    recording = deletable_recording(recording_id, current_user, via_api=True)
+    if recording is None:
         return jsonify(api_error('recording_not_found')), 404
-
-    # Check ownership (only owner can delete)
-    if recording.user_id != current_user.id:
+    refusal = delete_refusal(current_user, recording, via_api=True)
+    if refusal == NOT_OWNER:
         return jsonify(api_error('delete_owner_only')), 403
-
-    # Check if deletion is allowed
-    from src.models import SystemSetting
-    USERS_CAN_DELETE = bool(SystemSetting.get_setting('users_can_delete', os.environ.get('USERS_CAN_DELETE', 'true').lower() == 'true'))
-    if not USERS_CAN_DELETE and not current_user.is_admin:
+    if refusal:
         return jsonify(api_error('deletion_not_allowed')), 403
 
     # Same deletion as the web app: storage-aware media removal, snippets and
@@ -2483,15 +2866,14 @@ def delete_recording_audio(recording_id):
     recording = db.session.get(Recording, recording_id)
     if not recording or not has_recording_access(recording, current_user):
         return jsonify(api_error('recording_not_found')), 404
-    if recording.user_id != current_user.id:
+    if not is_owner(recording, current_user):
         return jsonify(api_error('delete_owner_only')), 403
-    from src.models import SystemSetting
-    USERS_CAN_DELETE = bool(SystemSetting.get_setting('users_can_delete', os.environ.get('USERS_CAN_DELETE', 'true').lower() == 'true'))
-    if not USERS_CAN_DELETE and not current_user.is_admin:
+    from src.services.recording_deletion import may_delete_recordings
+    if not may_delete_recordings(current_user):
         return jsonify(api_error('deletion_not_allowed')), 403
     if recording.audio_deleted_at:
         return jsonify(api_error('audio_already_removed')), 409
-    if recording.status not in ('COMPLETED', 'FAILED'):
+    if recording.status not in SETTLED_STATUSES:
         return jsonify(api_error('audio_remove_while_processing')), 409
 
     from src.services.retention import remove_recording_audio
@@ -2512,14 +2894,16 @@ def get_recording_status(recording_id):
     if not recording or not has_recording_access(recording, current_user):
         return jsonify(api_error('recording_not_found')), 404
 
-    # Place in its queue while the recording's job waits (1 = next), and
-    # which step that job is
+    # The recording's waiting and running jobs, read in one query (#728):
+    # its place in the queue while it waits (1 = next), which step it is, a
+    # finer stage code, and a real progress number where one exists (chunks
+    # finished of a total, or a measured fraction).
     from src.services.job_queue import job_queue
-    queue_position = job_queue.get_position_in_queue(recording_id)
-    stage = job_queue.get_stage(recording_id)
-    # The job itself: a finer stage code, and a real progress number where
-    # one exists (chunks finished of a total, or a measured fraction).
-    job = job_queue.get_active_job(recording_id)
+    jobs = job_queue.get_active_jobs(recording_id)
+    job = jobs[0] if jobs else None
+    waiting = next((j for j in reversed(jobs) if j.status == 'queued'), None)
+    queue_position = job_queue.position_of_job(waiting)
+    stage = job_queue.stage_of_job(job)
     from src.utils.dates import utc_iso
 
     return jsonify({
@@ -2753,7 +3137,7 @@ def update_tag(tag_id):
             name_error = regroup_name_error(tag, new_group_id, data.get('name') or tag.name)
             if name_error:
                 return jsonify(api_error(name_error)), 400
-            error_key = regroup_error(tag, new_group_id, current_user, has_recording_access)
+            error_key = regroup_error(tag, new_group_id, current_user)
             if error_key:
                 return jsonify(api_error(error_key)), 403
             tag.group_id = new_group_id
@@ -2831,10 +3215,8 @@ def delete_tag(tag_id):
         if tag.user_id != current_user.id:
             return jsonify(api_error('permission_denied')), 403
 
-    # Remove all recording associations
-    recording_ids = [rid for (rid,) in db.session.query(RecordingTag.recording_id).filter_by(tag_id=tag_id)]
-    RecordingTag.query.filter_by(tag_id=tag_id).delete()
-
+    # The tag's rows on recordings go with it (cascade), as on the web route
+    recording_ids = [rt.recording_id for rt in tag.recording_associations]
     db.session.delete(tag)
     # Shares the tag made end with it (#570, #582)
     from src.services.auto_shares import drop_stale_auto_shares
@@ -2845,46 +3227,17 @@ def delete_tag(tag_id):
 
 
 
-def _tag_problem(recording, tag):
-    """Why the caller may not apply tag to recording, or None."""
-    from src.models.organization import GroupMembership
-    if tag is None:
-        return 'not found'
-    if tag.group_id:
-        membership = GroupMembership.query.filter_by(group_id=tag.group_id, user_id=current_user.id).first()
-        if not membership:
-            return 'no access'
-        if recording.user_id != current_user.id and membership.role != 'admin':
-            return 'only the recording owner or a group admin can apply group tags'
-        return None
-    return None if tag.user_id == current_user.id else 'no access'
-
-
-def _share_scope_refusal(recording, tags):
-    """403 when applying these tags would share the recording and the token
-    lacks the share scope (mailr spec section 8); nothing has changed yet."""
-    from src.services.tag_sharing import share_targets
-    from src.utils.token_auth import current_api_token, scope_error_response
-    token = current_api_token()
-    if token is None or token.scope_set is None or 'share' in token.scope_set:
-        return None
-    if any(share_targets(recording, tag) for tag in tags):
-        return scope_error_response({'share'}, token)
-    return None
-
-
 @api_v1_bp.route('/recordings/<int:recording_id>/tags', methods=['POST'])
 @require_scope('write')
 @login_required
 def add_tags_to_recording(recording_id):
-    """Add tag(s) to a recording. Needs edit access; a group tag that shares
-    the recording also needs the share scope on a scoped token."""
+    """Add tag(s) to a recording by the rule of the web app: a personal tag of
+    the caller's own needs view access, a group tag the group rule (edit
+    access); a group tag that shares the recording also needs the share
+    scope on a scoped token."""
     recording = db.session.get(Recording, recording_id)
     if not recording or not has_recording_access(recording, current_user):
         return jsonify(api_error('recording_not_found')), 404
-
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
 
     data, body_error = json_object_body(optional=True)
     if body_error:
@@ -2902,30 +3255,28 @@ def add_tags_to_recording(recording_id):
             return jsonify({'error': translate('server.apiError.invalid_integer_value'), 'code': 'invalid_parameter'}), 400
         tag_ids = [tag_id]
 
+    # One rule for every path that puts a tag on a recording
+    # (src/services/tag_apply.py)
+    from src.services.tag_apply import attach_tags, share_scope_refusal, tag_apply_error
     errors = []
-    to_add = []
-    present = {rt.tag_id for rt in RecordingTag.query.filter_by(recording_id=recording_id)}
+    wanted = []
     for tag_id in tag_ids:
         tag = db.session.get(Tag, tag_id)
-        problem = _tag_problem(recording, tag)
-        if problem == 'not found':
+        problem = tag_apply_error(current_user, recording, tag)
+        if problem == 'tag_not_found':
             errors.append(f'Tag {tag_id} not found')
         elif problem:
             errors.append(f'No access to tag {tag_id}')
-        elif tag.id not in present and tag not in to_add:
-            to_add.append(tag)
+        else:
+            wanted.append(tag)
 
-    refusal = _share_scope_refusal(recording, to_add)
+    # A tag that would share the recording, now or when processing
+    # completes, needs the share scope; nothing has changed yet
+    refusal = share_scope_refusal(wanted, recording=recording)
     if refusal is not None:
         return refusal
 
-    from src.services.tag_sharing import apply_tag_shares
-    max_order = db.session.query(func.max(RecordingTag.order)).filter_by(recording_id=recording_id).scalar() or 0
-    added_tags = []
-    for offset, tag in enumerate(to_add, 1):
-        db.session.add(RecordingTag(recording_id=recording_id, tag_id=tag.id, order=max_order + offset))
-        apply_tag_shares(recording, tag)
-        added_tags.append({'id': tag.id, 'name': tag.name})
+    added_tags = [{'id': tag.id, 'name': tag.name} for tag in attach_tags(recording, wanted)]
 
     db.session.commit()
 
@@ -2942,24 +3293,35 @@ def add_tags_to_recording(recording_id):
 def replace_recording_tags(recording_id):
     """Set the recording's tags to exactly tag_ids, in that order.
 
-    Tags the caller cannot see (another user's personal tags) stay on the
-    recording. An unknown or forbidden id refuses the whole request.
+    The rules of adding and removing one tag apply (src/services/tag_apply.py):
+    a new tag needs tag_apply_error, and a visible tag left out is removed
+    when tag_remove_error allows it. A visible tag the caller may not remove
+    stays, and so do the tags the caller cannot see (another user's personal
+    tags, and a group tag of a group the caller is not in, which the
+    recording's owner removes with DELETE). A visible tag already on the recording may be listed to keep it.
+    An unknown or forbidden id refuses the whole request. Without edit access
+    the order of the tags already on the recording stays, as on the web
+    reorder route, and new tags go after them.
     """
     recording = db.session.get(Recording, recording_id)
     if not recording or not has_recording_access(recording, current_user):
         return jsonify({'error': translate('server.apiError.recording_not_found'), 'code': 'not_found'}), 404
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
     data, body_error = json_object_body(optional=True)
     if body_error:
         return body_error
     tag_ids = data.get('tag_ids')
     if not is_int_list(tag_ids):
         return jsonify({'error': translate('server.apiError.invalid_tag_ids_list'), 'code': 'invalid_parameter'}), 400
+    from src.services.tag_apply import attach_tags, detach_tags, share_scope_refusal, tag_apply_error, tag_remove_error
+    visible = {t.id for t in recording.get_visible_tags(current_user)}
+    current = RecordingTag.query.filter_by(recording_id=recording_id).order_by(RecordingTag.order).all()
+    current_ids = [rt.tag_id for rt in current]
     wanted, bad = [], []
     for tag_id in dict.fromkeys(tag_ids):
         tag = db.session.get(Tag, tag_id)
-        if _tag_problem(recording, tag):
+        if tag_id in visible and tag_id in current_ids:
+            wanted.append(tag)  # kept, not put on
+        elif tag_apply_error(current_user, recording, tag):
             bad.append(tag_id)
         else:
             wanted.append(tag)
@@ -2967,42 +3329,32 @@ def replace_recording_tags(recording_id):
         return jsonify({'error': translate('server.apiError.forbidden_tag_ids'), 'code': 'invalid_parameter',
                         'tag_ids': bad}), 400
 
-    visible = {t.id for t in recording.get_visible_tags(current_user)}
-    current = RecordingTag.query.filter_by(recording_id=recording_id).order_by(RecordingTag.order).all()
-    current_ids = [rt.tag_id for rt in current]
+    wanted_ids = {t.id for t in wanted}
     added = [t for t in wanted if t.id not in current_ids]
-    removed = [rt.tag_id for rt in current if rt.tag_id in visible and rt.tag_id not in {t.id for t in wanted}]
+    left_out = [rt.tag for rt in current if rt.tag_id in visible and rt.tag_id not in wanted_ids]
+    removable = [t for t in left_out if not tag_remove_error(current_user, recording, t)]
 
-    refusal = _share_scope_refusal(recording, added)
+    refusal = share_scope_refusal(added, recording=recording)
     if refusal is not None:
         return refusal
 
-    from src.services.tag_sharing import apply_tag_shares
-    for rt in current:
-        if rt.tag_id in removed:
-            db.session.delete(rt)
+    # Added first, so a share that a removed group tag gave and an added one
+    # still gives is kept (#570, #582)
+    attach_tags(recording, added)
+    removed = [t.id for t in detach_tags(recording, removable)]
     db.session.flush()
-    kept_hidden = [rt for rt in current if rt.tag_id not in visible]
-    by_id = {rt.tag_id: rt for rt in current if rt.tag_id not in removed}
-    order = 0
-    for tag in wanted:
-        order += 1
-        if tag.id in by_id:
-            if by_id[tag.id].order != order:
-                by_id[tag.id].order = order
-        else:
-            db.session.add(RecordingTag(recording_id=recording_id, tag_id=tag.id, order=order))
-            apply_tag_shares(recording, tag)
-    for rt in kept_hidden:
-        order += 1
-        rt.order = order
-    if removed:
-        # Shares a removed tag made end with it (#570, #582)
-        from src.services.auto_shares import drop_stale_auto_shares
-        drop_stale_auto_shares(recording_ids=[recording_id])
+    rows = RecordingTag.query.filter_by(recording_id=recording_id).order_by(RecordingTag.order).all()
+    if has_recording_access(recording, current_user, require_edit=True):
+        # The listed tags in their order, then the tags that stay
+        by_id = {rt.tag_id: rt for rt in rows}
+        ordered = [by_id[t.id] for t in wanted] + [rt for rt in rows if rt.tag_id not in wanted_ids]
+        for order, rt in enumerate(ordered, 1):
+            rt.order = order
+        rows = ordered
     db.session.commit()
     return jsonify({
-        'tags': [{'id': t.id, 'name': t.name, 'color': t.color} for t in wanted],
+        'tags': [{'id': rt.tag.id, 'name': rt.tag.name, 'color': rt.tag.color} for rt in rows
+                 if rt.tag_id in visible or rt.tag_id in wanted_ids],
         'added': [t.id for t in added],
         'removed': removed,
     })
@@ -3012,26 +3364,24 @@ def replace_recording_tags(recording_id):
 @require_scope('write')
 @login_required
 def remove_tag_from_recording(recording_id, tag_id):
-    """Remove a tag from a recording."""
+    """Remove a tag from a recording, by the rule of the web app: a personal
+    tag by its owner with view access, a group tag by the group rule or by
+    the recording's owner."""
     recording = db.session.get(Recording, recording_id)
     if not recording or not has_recording_access(recording, current_user):
         return jsonify(api_error('recording_not_found')), 404
 
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
-
-    recording_tag = RecordingTag.query.filter_by(
-        recording_id=recording_id,
-        tag_id=tag_id
-    ).first()
-
-    if not recording_tag:
+    from src.services.tag_apply import detach_tags, tag_remove_error
+    tag = db.session.get(Tag, tag_id)
+    error_key = tag_remove_error(current_user, recording, tag)
+    if error_key == 'tag_not_found':
         return jsonify(api_error('tag_not_on_recording')), 404
+    if error_key:
+        return jsonify(api_error(error_key)), 403
 
-    db.session.delete(recording_tag)
-    # Shares the tag made end with it (#570, #582)
-    from src.services.auto_shares import drop_stale_auto_shares
-    drop_stale_auto_shares(recording_ids=[recording_id])
+    # The shares the tag gave end with it (#570, #582)
+    if not detach_tags(recording, [tag]):
+        return jsonify(api_error('tag_not_on_recording')), 404
     db.session.commit()
 
     return jsonify({'success': True, 'message': translate('server.apiMessage.tagRemoved')})
@@ -3078,7 +3428,11 @@ def create_folder():
 def get_folder(folder_id):
     """Get a single folder by id."""
     from src.models.organization import Folder, GroupMembership
+    from src.services.folder_assign import folders_disabled_refusal
 
+    refusal = folders_disabled_refusal()
+    if refusal is not None:
+        return refusal
     folder = db.session.get(Folder, folder_id)
     if not folder:
         return jsonify(api_error('folder_not_found')), 404
@@ -3453,7 +3807,7 @@ def get_recording_speakers(recording_id):
     from src.services.transcript_segments import canonical_segments
     speakers_in_recording = []
     entries = {}
-    is_owner = recording.user_id == current_user.id
+    owns = is_owner(recording, current_user)
     owned = {}
     for seg in canonical_segments(recording) or []:
         named = seg['speaker'] if seg['speaker'] and seg['speaker'] != seg['speaker_label'] else None
@@ -3469,7 +3823,7 @@ def get_recording_speakers(recording_id):
             }
             speakers_in_recording.append(entry)
         entry['segment_count'] += 1
-    if is_owner:
+    if owns:
         ids = [e['speaker_id'] for e in speakers_in_recording if e['speaker_id']]
         if ids:
             owned = {sp.id: sp for sp in Speaker.query.filter(Speaker.id.in_(ids), Speaker.user_id == current_user.id)}
@@ -3540,6 +3894,11 @@ def assign_speakers(recording_id):
         if not has_recording_access(recording, current_user, require_edit=True):
             return jsonify(api_error('permission_denied')), 403
 
+        from src.services.reprocessing import transcript_edit_error
+        edit_error = transcript_edit_error(recording)
+        if edit_error:
+            return jsonify(api_error(edit_error)), 400
+
         data, body_error = json_object_body()
         if body_error:
             return body_error
@@ -3585,6 +3944,7 @@ def assign_speakers(recording_id):
                 'status': recording.status
             },
             'summary_queued': summary_queued,
+            'summary_deferred': result['summary_deferred'],
             'embeddings_updated': embeddings_updated,
             'snippets_created': snippets_created
         })
@@ -3603,43 +3963,11 @@ def identify_speakers(recording_id):
     Trigger LLM-based auto-identification of speakers from transcript context.
     Returns suggestions only - does not modify the recording.
 
-    Uses the shared identification service with JSON schema support,
-    name sanitization, and fallback logic.
+    Delegates to the web handler so both routes share one implementation.
+    ``include_error_detail=False`` keeps this API's generic error body.
     """
-    from src.services.speaker_identification import identify_speakers_from_transcript
-    from src.services.llm import LLMNotConfiguredError
-
-    try:
-        recording = db.session.get(Recording, recording_id)
-        if not recording or not has_recording_access(recording, current_user):
-            return jsonify(api_error('recording_not_found')), 404
-
-        if not recording.transcription:
-            return jsonify(api_error('no_transcription_for_identification')), 400
-
-        try:
-            transcription_data = json.loads(recording.transcription)
-        except (json.JSONDecodeError, TypeError):
-            return jsonify(api_error('transcription_format_unsupported_for_identification')), 400
-
-        if not isinstance(transcription_data, list):
-            return jsonify(api_error('transcription_format_unsupported_for_identification')), 400
-
-        speaker_map = identify_speakers_from_transcript(transcription_data, current_user.id, participants=recording.participants)
-
-        if not speaker_map:
-            return jsonify(api_error('no_speakers_in_transcription')), 400
-
-        return jsonify({'success': True, 'speaker_map': speaker_map})
-
-    except LLMNotConfiguredError:
-        return jsonify(api_error('text_model_not_configured')), 503
-    except ValueError as ve:
-        return jsonify({'error': str(ve)}), 503
-    except Exception as e:
-        log_failure(current_app.logger, 'error',
-                    f"Error during auto speaker identification for recording {recording_id}", e, traceback=True)
-        return jsonify(api_error('unexpected_error')), 500
+    from src.api.recordings import auto_identify_speakers as _web_auto_identify_speakers
+    return _web_auto_identify_speakers(recording_id, include_error_detail=False)
 
 
 # =============================================================================
@@ -3653,15 +3981,13 @@ def identify_speakers(recording_id):
 def start_transcription(recording_id):
     """Queue transcription for a recording."""
 
+    # Same rule, checks, clearing and settings as the web reprocess (#412).
+    from src.services.reprocessing import queue_transcription_reprocess, ReprocessError, reprocess_error
     recording = db.session.get(Recording, recording_id)
-    if not recording or not has_recording_access(recording, current_user):
-        return jsonify(api_error('recording_not_found')), 404
+    error = reprocess_error(recording, current_user, denied_key='permission_denied')
+    if error:
+        return jsonify(api_error(error[0])), error[1]
 
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
-
-    # Same checks, clearing and settings as the web reprocess (#412).
-    from src.services.reprocessing import queue_transcription_reprocess, ReprocessError
     data, body_error = json_object_body(optional=True)
     if body_error:
         return body_error
@@ -3694,16 +4020,14 @@ def start_transcription(recording_id):
 def start_summarization(recording_id):
     """Queue summarization for a recording with optional custom prompt."""
 
+    # Same rule, checks, clearing and parameters as the web reprocess,
+    # including prompt_mode and prompt_variables (#412).
+    from src.services.reprocessing import queue_summary_reprocess, ReprocessError, reprocess_error
     recording = db.session.get(Recording, recording_id)
-    if not recording or not has_recording_access(recording, current_user):
-        return jsonify(api_error('recording_not_found')), 404
+    error = reprocess_error(recording, current_user, denied_key='permission_denied')
+    if error:
+        return jsonify(api_error(error[0])), error[1]
 
-    if not has_recording_access(recording, current_user, require_edit=True):
-        return jsonify(api_error('permission_denied')), 403
-
-    # Same checks, clearing and parameters as the web reprocess, including
-    # prompt_mode and prompt_variables (#412).
-    from src.services.reprocessing import queue_summary_reprocess, ReprocessError
     data, body_error = json_object_body(optional=True)
     if body_error:
         return body_error
@@ -3864,7 +4188,7 @@ def inquire_v1():
     if body.get('stream'):
         return Response(stream_with_context(stream), mimetype='text/event-stream')
 
-    answer, steps, error = [], 0, None
+    answer, steps, error, keyword_search = [], 0, None, None
     for chunk in stream:
         for line in str(chunk).splitlines():
             if not line.startswith('data: '):
@@ -3880,6 +4204,8 @@ def inquire_v1():
             summary = event.get('agent_summary')
             if isinstance(summary, dict) and isinstance(summary.get('steps'), int):
                 steps = summary['steps']
+            if event.get('search_mode') == 'keyword':
+                keyword_search = event.get('degraded_reason')
     text = ''.join(answer)
     if error and not text:
         return jsonify({'error': error, 'code': 'inquire_failed'}), 502
@@ -3904,7 +4230,12 @@ def inquire_v1():
         return f'[{numbers[key]}]'
 
     text = link.sub(_cite, text)
-    return jsonify({'answer': text, 'citations': citations, 'mode_used': mode_used, 'steps': steps, 'usage': None})
+    result = {'answer': text, 'citations': citations, 'mode_used': mode_used, 'steps': steps, 'usage': None}
+    if keyword_search is not None:
+        # The embeddings were unavailable and the search ran as a keyword search (#723).
+        result['search_mode'] = 'keyword'
+        result['degraded_reason'] = keyword_search
+    return jsonify(result)
 
 
 # =============================================================================
@@ -3976,40 +4307,68 @@ def download_audio(recording_id):
 
     download = request.args.get('download', 'false').lower() == 'true'
 
-    # original_filename is user-controlled at upload time. Sanitize it
-    # via secure_filename before using it as a download name so null bytes or
-    # path-traversal segments can't reach a confused download dialog (this also
-    # feeds the S3 presigned Content-Disposition below).
-    from werkzeug.utils import secure_filename
-    raw_name = recording.original_filename or f'recording-{recording_id}.mp3'
-    safe_download_name = secure_filename(raw_name) or f'recording-{recording_id}'
-
+    # original_filename is user-controlled at upload time. Path segments,
+    # quotes and control characters are removed so they can't reach a confused
+    # download dialog or the header; non-ASCII letters are kept and sent as
+    # RFC 5987 filename* with an ASCII fallback (#755). This also feeds the S3
+    # presigned Content-Disposition below. The extension is the stored
+    # format's, since a conversion leaves original_filename as uploaded (#762).
+    from src.utils.filenames import (clean_download_name, download_extension,
+                                     download_fallback_name, with_download_extension)
+    serve_mime = served_media_mime(recording.mime_type or 'audio/mpeg')
+    safe_download_name = (clean_download_name(recording.original_filename)
+                          or f'recording-{recording_id}')
+    ext = download_extension(served_media_mime(recording.mime_type, recording.audio_path),
+                             recording.audio_path, safe_download_name)
+    safe_download_name = with_download_extension(safe_download_name, ext)
+    fallback_name = download_fallback_name(f'recording-{recording_id}', safe_download_name)
     storage = get_storage_service()
     delivery = storage.get_audio_delivery(
         recording.audio_path,
         download=download,
-        mime_type=served_media_mime(recording.mime_type or 'audio/mpeg'),
+        mime_type=serve_mime,
         download_name=safe_download_name,
+        fallback_name=fallback_name,
         is_public=False,
     )
 
     if delivery.mode == 'redirect_url':
+        # The same revision rule as the web route (#720): a range under an
+        # earlier revision is refused before the redirect.
+        rejection = stale_media_redirect_response(recording, download=download)
+        if rejection is not None:
+            return rejection
         return redirect(delivery.url, code=302)
 
     if not delivery.local_path or not os.path.exists(delivery.local_path):
         return jsonify(api_error('audio_file_not_found')), 404
 
-    return sandbox_media_response(send_file(
-        delivery.local_path,
-        mimetype=served_media_mime(recording.mime_type or 'audio/mpeg'),
-        as_attachment=download,
-        download_name=safe_download_name,
-    ))
+    return recording_media_response(recording, delivery.local_path, serve_mime,
+                                    download=download, download_name=safe_download_name)
 
 
 # =============================================================================
 # Batch Operations
 # =============================================================================
+
+def _batch_add_tags(recording_ids, tag_ids, needs_edit):
+    """The tags a batch PATCH adds, in order (unknown ids left out), and the
+    share-scope refusal when one of them would share a recording the batch
+    may change, as on the single add (src/services/tag_apply.py). needs_edit
+    is True when the batch changes more than tags and per-user fields."""
+    from src.services.tag_apply import share_scope_refusal, tag_apply_error
+    tags = [tag for tag in (db.session.get(Tag, tag_id) for tag_id in dict.fromkeys(tag_ids)) if tag is not None]
+    for recording_id in dict.fromkeys(recording_ids):
+        recording = db.session.get(Recording, recording_id)
+        if not recording or not has_recording_access(recording, current_user) \
+                or (needs_edit and not has_recording_access(recording, current_user, require_edit=True)):
+            continue
+        allowed = [tag for tag in tags if not tag_apply_error(current_user, recording, tag)]
+        refusal = share_scope_refusal(allowed, recording=recording)
+        if refusal is not None:
+            return refusal, tags
+    return None, tags
+
 
 @api_v1_bp.route('/recordings/batch', methods=['PATCH'])
 @require_scope('write')
@@ -4036,34 +4395,51 @@ def batch_update_recordings():
         if key in updates and not is_int_list(updates[key]):
             return jsonify(api_error('invalid_tag_ids')), 400
     # The same flag reading as the single PATCH (#665, #674)
-    flags, flag_error = flag_fields(updates, ('is_inbox', 'is_highlighted', 'is_archived'))
+    flags, flag_error = flag_fields(updates, PER_USER_FLAGS)
     if flag_error:
         return flag_error
+    # Notes are per recording and per user: the same text on every listed
+    # recording is refused, before any change. The single PATCH and the
+    # notes PUT write them.
+    if 'notes' in updates:
+        return jsonify(api_error('notes_not_batchable')), 400
+    # The per-user fields need view access only, as on the single PATCH
+    # (needs_edit_access). Tags follow the rules of the single add and
+    # remove, which a view-only recipient may meet (a personal tag of their
+    # own). Any other update needs edit access.
+    needs_edit = needs_edit_access(updates, view_keys=('add_tag_ids', 'remove_tag_ids'))
+    # A tag that would share a recording needs the share scope, checked
+    # before the first change
+    add_tags = []
+    if updates.get('add_tag_ids'):
+        tag_refusal, add_tags = _batch_add_tags(recording_ids, updates['add_tag_ids'], needs_edit)
+        if tag_refusal is not None:
+            return tag_refusal
 
     # If folder_id is being set on the batch, validate target folder access
     # once up front. The same destination folder applies to every recording
     # in the batch, so the permission check is identical for all of them.
-    target_folder_id = None
     target = None
+    folder_shares_created = 0
     if 'folder_id' in updates:
         new_folder_id = updates['folder_id']
         if new_folder_id is not None and not is_db_id(new_folder_id):
             return jsonify(api_error('invalid_folder_id')), 400
         if new_folder_id is not None:
-            from src.models.organization import Folder, GroupMembership
+            # A move into a folder needs folders on; taking recordings out
+            # of their folders does not
+            from src.services.folder_assign import folders_disabled_refusal
+            refusal = folders_disabled_refusal()
+            if refusal is not None:
+                return refusal
+            from src.models.organization import Folder
+            from src.services.folder_assign import folder_use_error
             target = db.session.get(Folder, new_folder_id)
             if not target:
                 return jsonify(api_error('folder_id_not_found', folderId=new_folder_id)), 404
-            if target.group_id is None:
-                if target.user_id != current_user.id:
-                    return jsonify(api_error('target_folder_access_denied')), 403
-            else:
-                membership = GroupMembership.query.filter_by(
-                    user_id=current_user.id, group_id=target.group_id
-                ).first()
-                if not membership:
-                    return jsonify(api_error('target_folder_access_denied')), 403
-            target_folder_id = new_folder_id
+            error_key = folder_use_error(target, current_user, 'target_folder_access_denied')
+            if error_key:
+                return jsonify(api_error(error_key)), 403
 
     results = []
     for recording_id in recording_ids:
@@ -4072,12 +4448,12 @@ def batch_update_recordings():
             results.append({'id': recording_id, 'success': False, **api_error('not_found')})
             continue
 
-        if not has_recording_access(recording, current_user, require_edit=True):
+        if needs_edit and not has_recording_access(recording, current_user, require_edit=True):
             results.append({'id': recording_id, 'success': False, **api_error('permission_denied')})
             continue
 
         if target is not None:
-            from src.api.folders import folder_assign_error
+            from src.services.folder_assign import folder_assign_error
             error_key = folder_assign_error(recording, target, current_user, 'target_folder_access_denied')
             if error_key:
                 results.append({'id': recording_id, 'success': False, **api_error(error_key)})
@@ -4094,78 +4470,34 @@ def batch_update_recordings():
             if 'is_archived' in flags:
                 set_user_archived(recording, current_user, flags['is_archived'], commit=False)
             if 'folder_id' in updates:
-                # `target_folder_id` already validated above (None to remove,
-                # or a valid folder id the caller has access to).
-                recording.folder_id = target_folder_id
-                if target is not None:
-                    from src.api.folders import apply_group_folder_shares
-                    apply_group_folder_shares(recording, target)
+                # `target` already validated above (None to remove, or a
+                # folder the caller may put this recording in). The folder's
+                # shares, and the end of the previous folder's (#515, #582).
+                from src.services.folder_assign import assign_folder
+                folder_shares_created += assign_folder(recording, target)
 
-            # Handle tag additions.
-            # Authorize each tag_id: personal tags must be owned, group
-            # tags require caller membership in the tag's group. Without
-            # this check, the batch endpoint was an IDOR that let any
-            # user attach arbitrary tag_ids (including admin-curated or
-            # other users' private tags) to their own recordings.
-            if 'add_tag_ids' in updates:
-                from src.models.organization import Tag, GroupMembership
-                for tag_id in updates['add_tag_ids']:
-                    tag = db.session.get(Tag, tag_id)
-                    if tag is None:
-                        continue  # silently skip unknown ids
-                    if tag.group_id is None:
-                        if tag.user_id != current_user.id:
-                            continue  # not yours
-                    else:
-                        membership = GroupMembership.query.filter_by(
-                            user_id=current_user.id, group_id=tag.group_id
-                        ).first()
-                        if membership is None:
-                            continue  # not a member of the tag's group
-                        if recording.user_id != current_user.id and membership.role != 'admin':
-                            continue  # another user's recording: group admins only (#578)
-                    existing = RecordingTag.query.filter_by(
-                        recording_id=recording_id,
-                        tag_id=tag_id
-                    ).first()
-                    if not existing:
-                        max_order = db.session.query(func.max(RecordingTag.order)).filter_by(
-                            recording_id=recording_id
-                        ).scalar() or 0
-                        recording_tag = RecordingTag(
-                            recording_id=recording_id,
-                            tag_id=tag_id,
-                            order=max_order + 1
-                        )
-                        db.session.add(recording_tag)
+            # Tag additions by the rule of every path that puts a tag on a
+            # recording (src/services/tag_apply.py): a tag the caller may not
+            # put on this recording is skipped (#578), and a group tag shares
+            # the recording as on the single add.
+            if add_tags:
+                from src.services.tag_apply import attach_tags, tag_apply_error
+                attach_tags(recording, [tag for tag in add_tags
+                                        if not tag_apply_error(current_user, recording, tag)])
 
-            # Handle tag removals. Removing an unauthorised tag from
-            # one's own recording isn't an IDOR per se (you're only
-            # editing your own RecordingTag rows) but symmetry keeps
-            # the contract simple.
-            if 'remove_tag_ids' in updates:
-                from src.models.organization import Tag, GroupMembership
-                for tag_id in updates['remove_tag_ids']:
-                    tag = db.session.get(Tag, tag_id)
-                    if tag is None:
-                        continue
-                    if tag.group_id is None:
-                        if tag.user_id != current_user.id:
-                            continue
-                    else:
-                        is_member = GroupMembership.query.filter_by(
-                            user_id=current_user.id, group_id=tag.group_id
-                        ).first() is not None
-                        if not is_member:
-                            continue
-                    RecordingTag.query.filter_by(
-                        recording_id=recording_id,
-                        tag_id=tag_id
-                    ).delete()
+            # Tag removals by the rule of the single remove
+            # (src/services/tag_apply.py): a personal tag by its owner, a
+            # group tag by the group rule or the recording's owner; others
+            # are skipped. The shares a
+            # removed tag gave end with it (#570, #582).
+            if updates.get('remove_tag_ids'):
+                from src.services.tag_apply import detach_tags, tag_remove_error
+                remove_tags = [db.session.get(Tag, tag_id) for tag_id in dict.fromkeys(updates['remove_tag_ids'])]
+                detach_tags(recording, [tag for tag in remove_tags if tag is not None and not tag_remove_error(
+                    current_user, recording, tag)])
 
-            if 'folder_id' in updates or 'remove_tag_ids' in updates:
-                # Leaving a group folder or losing a group tag ends the
-                # shares it made (#570, #582)
+            if 'folder_id' in updates:
+                # Leaving a group folder ends the shares it made (#570, #582)
                 from src.services.auto_shares import drop_stale_auto_shares
                 drop_stale_auto_shares(recording_ids=[recording_id])
 
@@ -4174,6 +4506,13 @@ def batch_update_recordings():
             results.append({'id': recording_id, 'success': False,
                             'error': unexpected_error_body(e)['error']})
 
+    # A move that shares a recording needs the share scope on a scoped
+    # token; a refusal changes none of the recordings.
+    from src.services.folder_assign import share_refusal
+    refusal = share_refusal(folder_shares_created)
+    if refusal is not None:
+        db.session.rollback()
+        return refusal
     db.session.commit()
 
     success_count = sum(1 for r in results if r['success'])
@@ -4204,19 +4543,22 @@ def batch_delete_recordings():
     if not is_int_list(recording_ids):
         return jsonify(api_error('invalid_recording_ids_list')), 400
 
-    from src.models import SystemSetting
-    USERS_CAN_DELETE = bool(SystemSetting.get_setting('users_can_delete', os.environ.get('USERS_CAN_DELETE', 'true').lower() == 'true'))
-    if not USERS_CAN_DELETE and not current_user.is_admin:
+    from src.services.recording_deletion import (
+        MAX_BATCH_DELETE, deletable_recording, delete_refusal, may_delete_recordings)
+    if len(recording_ids) > MAX_BATCH_DELETE:
+        return jsonify(api_error('bulk_delete_limit', max=MAX_BATCH_DELETE)), 400
+    allowed = may_delete_recordings(current_user)
+    if not allowed:
         return jsonify(api_error('deletion_not_allowed')), 403
 
     results = []
     for recording_id in recording_ids:
-        recording = db.session.get(Recording, recording_id)
-        if not recording or not (current_user.is_admin or has_recording_access(recording, current_user)):
+        recording = deletable_recording(recording_id, current_user, via_api=True)
+        if recording is None:
             results.append({'id': recording_id, 'success': False, **api_error('not_found')})
             continue
 
-        if recording.user_id != current_user.id and not current_user.is_admin:
+        if delete_refusal(current_user, recording, via_api=True, allowed=allowed):
             results.append({'id': recording_id, 'success': False, **api_error('permission_denied')})
             continue
 
@@ -4260,28 +4602,30 @@ def batch_transcribe_recordings():
     # A list of ids, every item checked before the first change (#666)
     if not is_int_list(recording_ids):
         return jsonify(api_error('invalid_recording_ids_list')), 400
+    # Same rule, batch cap, checks, clearing and settings as a single reprocess (#412).
+    from src.services.reprocessing import (
+        batch_size_error, queue_transcription_reprocess, reprocess_error, ReprocessError)
+    cap_error = batch_size_error(recording_ids)
+    if cap_error:
+        return jsonify(cap_error), 400
 
     results = []
     for recording_id in recording_ids:
         recording = db.session.get(Recording, recording_id)
-        if not recording or not has_recording_access(recording, current_user):
-            results.append({'id': recording_id, 'success': False, **api_error('not_found')})
+        error = reprocess_error(recording, current_user, denied_key='permission_denied', missing_key='not_found')
+        if error:
+            results.append({'id': recording_id, 'success': False, **api_error(error[0])})
             continue
 
-        if not has_recording_access(recording, current_user, require_edit=True):
-            results.append({'id': recording_id, 'success': False, **api_error('permission_denied')})
-            continue
-
-        # Same checks, clearing and settings as a single reprocess (#412).
-        from src.services.reprocessing import queue_transcription_reprocess, ReprocessError
         try:
             job_id = queue_transcription_reprocess(recording, current_user)
             results.append({'id': recording_id, 'success': True, 'job_id': job_id})
+        # Every refused recording has its error and code, as the rule's refusals above.
         except ReprocessError as e:
-            results.append({'id': recording_id, 'success': False, 'error': e.message})
+            results.append({'id': recording_id, 'success': False, **api_error(e.code)})
         except Exception as e:
-            results.append({'id': recording_id, 'success': False,
-                            'error': unexpected_error_body(e)['error']})
+            db.session.rollback()
+            results.append({'id': recording_id, 'success': False, **unexpected_error_body(e)})
 
     success_count = sum(1 for r in results if r['success'])
     return jsonify({
@@ -4439,9 +4783,11 @@ def upload_recording():
       - file (required)
       - notes (optional)
       - title (optional)
-      - meeting_date (optional, ISO 8601; stored exactly as given)
+      - meeting_date (optional, ISO 8601 date or datetime; a date alone is
+        stored as noon UTC; another value is refused with 400
+        invalid_meeting_date)
       - file_last_modified (optional, ms epoch; treated as the END of the
-        recording — meeting_date is estimated as this minus the media
+        recording: meeting_date is estimated as this minus the media
         duration, rounded to the nearest 15 minutes. Send meeting_date
         instead to store an exact start time.)
       - language (optional)
@@ -4471,6 +4817,12 @@ def upload_recording():
     from src.services import external_refs as xr
     form = request.form
 
+    # A meeting date the upload cannot store is refused before the file is
+    # read, as on the PATCH; the web upload falls back to the file's date.
+    try:
+        parse_meeting_date(form.get('meeting_date'))
+    except MeetingDateError:
+        return jsonify(api_error('invalid_meeting_date')), 400
     participants = form.get('participants')
     if participants is not None and len(participants) > PARTICIPANTS_MAX_CHARS:
         return jsonify({'error': translate('server.apiError.participants_too_long'), 'code': 'invalid_parameter'}), 400
@@ -4491,7 +4843,7 @@ def upload_recording():
 
     def _replay():
         earlier = (Recording.query
-                   .filter(Recording.user_id == current_user.id, Recording.upload_idempotency_key == key,
+                   .filter(owned_condition(current_user), Recording.upload_idempotency_key == key,
                            Recording.created_at >= cutoff)
                    .order_by(Recording.id.desc()).first())
         if earlier is None:
@@ -4507,33 +4859,47 @@ def upload_recording():
             return replay
         # The key is unique per user (#476): one older than 24 hours is
         # cleared so this upload can take it.
-        Recording.query.filter(Recording.user_id == current_user.id, Recording.upload_idempotency_key == key,
+        Recording.query.filter(owned_condition(current_user), Recording.upload_idempotency_key == key,
                                Recording.created_at < cutoff).update({'upload_idempotency_key': None},
                                                                      synchronize_session=False)
         db.session.commit()
 
     # Report tags and folders the upload cannot use (the pipeline drops them).
-    def _usable(item):
-        return item is not None and (item.user_id == current_user.id or (
-            item.group_id and GroupMembership.query.filter_by(group_id=item.group_id,
-                                                              user_id=current_user.id).first()))
     asked_tags = [form.get(f'tag_ids[{i}]') for i in range(100) if form.get(f'tag_ids[{i}]')] \
         or ([form.get('tag_id')] if form.get('tag_id') else [])
-    ignored_tags = []
+    from src.services.tag_apply import share_scope_refusal, tag_use_error
+    ignored_tags, usable_tags = [], []
     for raw in asked_tags:
         tag = db.session.get(Tag, int(raw)) if str(raw).isdigit() else None
-        if not _usable(tag):
+        if tag_use_error(current_user.id, tag):
             ignored_tags.append(int(raw) if str(raw).isdigit() else raw)
+        else:
+            usable_tags.append(tag)
     ignored_folder = None
+    upload_folder = None
     if form.get('folder_id'):
+        from src.services.folder_assign import folder_share_refusal, placement_error
         raw = form.get('folder_id')
         folder = db.session.get(Folder, int(raw)) if str(raw).isdigit() else None
-        if not _usable(folder):
+        if folder is None or placement_error(current_user.id, folder, current_user, 'ignored'):
             ignored_folder = int(raw) if str(raw).isdigit() else raw
+        else:
+            upload_folder = folder
     if (form.get('strict') or '').lower() == 'true' and (ignored_tags or ignored_folder is not None):
         return jsonify({'error': translate('server.apiError.upload_tag_or_folder_forbidden'),
                         'code': 'invalid_parameter',
                         'ignored': {'tag_ids': ignored_tags, 'folder_id': ignored_folder}}), 400
+    if upload_folder is not None:
+        # Uploading into a group folder shares the recording: a scoped token
+        # needs the share scope, as a move into the folder does.
+        refusal = folder_share_refusal(upload_folder, current_user.id)
+        if refusal is not None:
+            return refusal
+    # A tag that would share the recording when processing completes needs
+    # the share scope, as on POST /recordings/{id}/tags; nothing is stored
+    tag_refusal = share_scope_refusal(usable_tags, owner_id=current_user.id)
+    if tag_refusal is not None:
+        return tag_refusal
 
     def _prepare(recording):
         if participants is not None:

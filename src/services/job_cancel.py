@@ -30,6 +30,8 @@ from datetime import datetime
 from types import SimpleNamespace
 
 from src.database import db
+from src.models.recording_status import JOB_HELD_STATUSES, SETTLED_STATUSES
+from src.services.recording_outcome import mark_completed, mark_failed, restore_status
 
 logger = logging.getLogger(__name__)
 
@@ -111,9 +113,11 @@ def _restore_snapshot(recording, state):
             continue
         setattr(recording, field, state.get(field))
     status = state.get('status')
-    if status not in ('COMPLETED', 'FAILED'):
+    if status not in SETTLED_STATUSES:
         status = 'COMPLETED' if _has_transcript(recording) else 'FAILED'
-    recording.status = status
+    # Exactly as saved: the error message came back with the snapshot, and
+    # completed_at was never cleared.
+    restore_status(recording, status)
 
     Event.query.filter_by(recording_id=recording.id).delete()
     for row in state.get('events') or []:
@@ -138,6 +142,20 @@ def _has_transcript(recording):
     return bool(_has_transcript_content(text) and not is_transcription_error(text))
 
 
+def _settle_by_transcript(recording, this_run):
+    """COMPLETED when a transcript is stored, else FAILED as canceled.
+
+    this_run: the transcript was made by the canceled run, which completes
+    now. An earlier transcript keeps the completed_at it was made at.
+    """
+    if not _has_transcript(recording):
+        mark_failed(recording, CANCELED_MESSAGE)
+    elif this_run:
+        mark_completed(recording)
+    else:
+        restore_status(recording, 'COMPLETED')
+
+
 def settle_recording(recording, job, ran):
     """Put the recording in its state after the cancel of ``job``.
 
@@ -149,6 +167,9 @@ def settle_recording(recording, job, ran):
 
     if is_background(job.job_type):
         return 'unchanged'
+    # A canceled run drops the summary an edit deferred.
+    from src.services.reprocessing import clear_deferred_follow_up_summary
+    clear_deferred_follow_up_summary(recording)
     state = _load_snapshot(job.restore_state)
 
     if job.job_type not in _TRANSCRIPTION_SIDE and state is not None:
@@ -166,15 +187,15 @@ def settle_recording(recording, job, ran):
                 from src.tasks.processing import finish_processing
                 finish_processing(recording.id, extract_events=False)
             else:
-                recording.status = 'COMPLETED'
+                # An earlier transcript: its completed_at stays.
+                restore_status(recording, 'COMPLETED')
         return 'kept'
 
     if state is not None:
         _restore_snapshot(recording, state)
         return 'restored'
 
-    recording.status = 'FAILED'
-    recording.error_message = CANCELED_MESSAGE
+    mark_failed(recording, CANCELED_MESSAGE)
     recording.transcription = 'ERROR_JSON:' + json.dumps(_CANCELED_CARD, ensure_ascii=False)
     return 'canceled'
 
@@ -350,10 +371,12 @@ def finish_canceled_job(job_id, recording_id, loaded_created_at=None, job_create
             logger.error(f"Could not settle recording {recording_id} after the cancel of job {job_id}: "
                          f"{type(e).__name__}")
             recording = db.session.get(Recording, recording_id)
-            if recording is not None and recording.status in ('QUEUED', 'PROCESSING', 'SUMMARIZING'):
-                recording.status = 'COMPLETED' if _has_transcript(recording) else 'FAILED'
-                if recording.status == 'FAILED':
-                    recording.error_message = CANCELED_MESSAGE
+            if recording is not None and recording.status in JOB_HELD_STATUSES:
+                _settle_by_transcript(recording, this_run=(view.job_type in _TRANSCRIPTION_SIDE
+                                                           or _is_auto_summary(view)))
+            if recording is not None:
+                from src.services.reprocessing import clear_deferred_follow_up_summary
+                clear_deferred_follow_up_summary(recording)
         _cancel_dependents(view)
 
     job = db.session.get(ProcessingJob, job_id)

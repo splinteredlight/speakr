@@ -6,6 +6,8 @@ import { isValidDateInput } from './modules/utils/date-filter.js';
 import { resolveInitialSort } from './modules/utils/sort-preference.js';
 import { keepSelectionAfterReconcile } from './modules/utils/reconcile-selection.js';
 import { releasesToShow, releaseVersion } from './modules/utils/whats-new.js';
+import { copySpanLabel } from './modules/utils/copy-span.js';
+import { isPipelineStatus, isSettledStatus } from './modules/utils/recording-status.js';
 import { useUpload } from './modules/composables/upload.js';
 import { useAudio } from './modules/composables/audio.js';
 import { useUI } from './modules/composables/ui.js';
@@ -17,8 +19,6 @@ import { useReprocess } from './modules/composables/reprocess.js';
 import { useTranscription } from './modules/composables/transcription.js';
 import { useFindReplace } from './modules/composables/find-replace.js';
 import { useAsrEditor } from './modules/composables/asr-editor.js';
-import { createAsrEditorPane } from './modules/asr-editor/pane.js';
-import { createAsrEditorTimeline } from './modules/asr-editor/timeline.js';
 import { useSpeakers } from './modules/composables/speakers.js';
 import { useSpeakerModal } from './modules/composables/speaker-modal.js';
 import { useChat } from './modules/composables/chat.js';
@@ -32,6 +32,8 @@ import { useBulkSelection } from './modules/composables/bulk-selection.js';
 import { useBulkOperations } from './modules/composables/bulk-operations.js';
 import { useFolders } from './modules/composables/folders.js';
 import { usePhoneLayout } from './modules/composables/phone-layout.js';
+import { useRecordingRules } from './modules/composables/recording-rules.js';
+import { useListFilters } from './modules/composables/list-filters.js';
 import { useAppShortcuts } from './modules/composables/shortcuts.js';
 
 // Import utilities
@@ -52,6 +54,8 @@ import {
 import { canCancelUpload } from './modules/utils/upload-cancel.js';
 import { installCloseOutside } from './modules/utils/close-outside.js';
 import { installTabsBarFit } from './modules/utils/tabs-bar-fit.js';
+import { installMetaRowFit, hiddenMetaFacts, FIT_EVENT as META_ROW_FIT_EVENT } from './modules/utils/meta-row-fit.js';
+import { createPopoverDismissal } from './modules/utils/popover-dismiss.js';
 import {
     detectPlatform,
     getAudioCapabilities,
@@ -146,7 +150,7 @@ const parseUnformattedError = (text) => {
             patterns: ['maximum content size limit', 'file too large', '413', 'payload too large', 'exceeded'],
             title: _t('errors.fileTooLargeTitle', 'File too large'),
             message: _t('errors.fileTooLargeMessage', 'The file is over the transcription service\'s size limit.'),
-            guidance: _t('errors.fileTooLargeGuidance', 'Enable audio chunking in your admin settings, or compress the audio file before uploading. If chunking is already enabled the file may still exceed the per-chunk limit.'),
+            guidance: _t('errors.fileTooLargeGuidance', "An administrator can raise the service's size limit, or set ASR_ENABLE_CHUNKING=true with ASR_MAX_DURATION_SECONDS so long recordings are sent in parts."),
             icon: 'fa-file-audio',
             type: 'size_limit'
         },
@@ -253,6 +257,7 @@ const parseUnformattedError = (text) => {
 document.addEventListener('DOMContentLoaded', async () => {
     installCloseOutside();
     installTabsBarFit();
+    installMetaRowFit();
     // Initialize i18n before creating Vue app (if not already initialized)
     try {
         if (window.i18n && !window.i18n.currentLocale) {
@@ -387,7 +392,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 has_budget: false,
                 budget: null,
                 usage: 0,
-                percentage: 0
+                percentage: 0,
+                level: null
             });
             const isDarkMode = ref(false);
             const currentColorScheme = ref('blue');
@@ -723,47 +729,97 @@ document.addEventListener('DOMContentLoaded', async () => {
             // when there is clearly more room there, and cap height with
             // internal scrolling otherwise.
             const hintsPopoverStyle = ref({});
-            const toggleHintsPopover = (event) => {
-                if (showHintsPopover.value) {
-                    showHintsPopover.value = false;
+            // The popovers that open from a chip of the metadata row (the
+            // hints and the "More" list): one toggle, one placement and one
+            // way to close them (popover-dismiss.js).
+            const chipPopovers = createPopoverDismissal(document);
+            const toggleChipPopover = (event, open, style, popoverSelector) => {
+                if (open.value) {
+                    open.value = false;
+                    chipPopovers.release(open);
                     return;
                 }
                 const btn = event.currentTarget;
-                hintsPopoverStyle.value = {};
-                showHintsPopover.value = true;
+                // The chip and its popover share this wrapper
+                const root = btn.parentElement;
+                style.value = {};
+                open.value = true;
+                chipPopovers.track(open, root, () => { open.value = false; });
                 nextTick(() => {
-                    const pop = btn.closest('.relative')?.querySelector('.hints-popover');
-                    if (!pop) return;
-                    const margin = 8;
-                    const rect = pop.getBoundingClientRect();
-                    const btnRect = btn.getBoundingClientRect();
-                    const style = {};
-
-                    const overflowRight = rect.right - (window.innerWidth - margin);
-                    if (overflowRight > 0) {
-                        // Never shift so far that the left edge leaves the viewport.
-                        const shift = Math.min(overflowRight, Math.max(rect.left - margin, 0));
-                        style.transform = `translateX(-${Math.round(shift)}px)`;
-                    }
-
-                    const spaceBelow = window.innerHeight - margin - rect.top;
-                    const spaceAbove = btnRect.top - margin;
-                    if (rect.height > spaceBelow) {
-                        if (spaceBelow < 120 && spaceAbove > spaceBelow) {
-                            style.top = 'auto';
-                            style.bottom = '100%';
-                            style.marginTop = '0';
-                            style.marginBottom = '0.25rem';
-                            style.maxHeight = `${Math.floor(spaceAbove)}px`;
-                        } else {
-                            style.maxHeight = `${Math.floor(spaceBelow)}px`;
-                        }
-                        style.overflowY = 'auto';
-                    }
-
-                    hintsPopoverStyle.value = style;
+                    const pop = root.querySelector(popoverSelector);
+                    if (pop) style.value = placeChipPopover(btn, pop);
                 });
             };
+            const toggleHintsPopover = (event) =>
+                toggleChipPopover(event, showHintsPopover, hintsPopoverStyle, '.hints-popover');
+            const placeChipPopover = (btn, pop) => {
+                const margin = 8;
+                const rect = pop.getBoundingClientRect();
+                const btnRect = btn.getBoundingClientRect();
+                const style = {};
+
+                // The popover stays inside the metadata row (its padding
+                // included), not only inside the window, so it never lies
+                // against the edge of the card around the row.
+                let limitLeft = margin;
+                let limitRight = window.innerWidth - margin;
+                const row = btn.closest('[data-meta-row]');
+                if (row) {
+                    const rowRect = row.getBoundingClientRect();
+                    const rowStyle = getComputedStyle(row);
+                    limitLeft = Math.max(limitLeft, rowRect.left + (parseFloat(rowStyle.paddingLeft) || 0));
+                    limitRight = Math.min(limitRight, rowRect.right - (parseFloat(rowStyle.paddingRight) || 0));
+                }
+                // Narrowed to the row; a smaller limit of the popover's own stays.
+                const ownMax = parseFloat(getComputedStyle(pop).maxWidth) || Infinity;
+                style.maxWidth = `${Math.floor(Math.min(ownMax, limitRight - limitLeft))}px`;
+                if (rect.right > limitRight) {
+                    // Opened from the end of the row, it aligns with the end
+                    // of its chip, as a menu does; it never shifts so far that
+                    // its left edge leaves the row.
+                    const wanted = Math.max(rect.right - btnRect.right, rect.right - limitRight);
+                    const shift = Math.min(wanted, Math.max(rect.left - limitLeft, 0));
+                    style.transform = `translateX(-${Math.round(shift)}px)`;
+                }
+
+                const spaceBelow = window.innerHeight - margin - rect.top;
+                const spaceAbove = btnRect.top - margin;
+                if (rect.height > spaceBelow) {
+                    if (spaceBelow < 120 && spaceAbove > spaceBelow) {
+                        style.top = 'auto';
+                        style.bottom = '100%';
+                        style.marginTop = '0';
+                        style.marginBottom = '0.25rem';
+                        style.maxHeight = `${Math.floor(spaceAbove)}px`;
+                    } else {
+                        style.maxHeight = `${Math.floor(spaceBelow)}px`;
+                    }
+                    style.overflowY = 'auto';
+                }
+
+                return style;
+            };
+            // The "More" chip of the metadata row lists the facts that
+            // meta-row-fit.js hid because they did not fit on the line.
+            const showMetaMorePopover = ref(false);
+            const metaMorePopoverStyle = ref({});
+            const metaMoreItems = ref([]);
+            const toggleMetaMorePopover = (event) => {
+                if (!showMetaMorePopover.value) {
+                    metaMoreRow = event.currentTarget.closest('[data-meta-row]');
+                    metaMoreItems.value = hiddenMetaFacts(metaMoreRow);
+                }
+                toggleChipPopover(event, showMetaMorePopover, metaMorePopoverStyle, '.meta-more-popover');
+            };
+            // When the row is fitted again while the list is open (a resize,
+            // another recording), the list shows the facts hidden now.
+            let metaMoreRow = null;
+            document.addEventListener(META_ROW_FIT_EVENT, (event) => {
+                if (!showMetaMorePopover.value || event.target !== metaMoreRow) return;
+                const items = hiddenMetaFacts(metaMoreRow);
+                if (items.length) metaMoreItems.value = items;
+                else showMetaMorePopover.value = false;
+            });
             const uploadTranscriptionModel = ref('');
             const uploadPromptVariables = reactive({});  // {variableName: value}
             const showPromptVariablesPanel = ref(true);  // expander state
@@ -783,7 +839,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             const includeChildFolders = ref(false);
 
             // --- Modal State ---
-            const showEditModal = ref(false);
             const showDeleteModal = ref(false);
             const showEditTagsModal = ref(false);
             const selectedNewTagId = ref('');
@@ -1004,6 +1059,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     || '';
                 showTranslationModal.value = true;
             };
+            // Another recording: the chip popovers of the last one close
+            watch(() => selectedRecording.value?.id, () => chipPopovers.closeAll());
             watch(() => selectedRecording.value?.id, () => {
                 viewingTranslation.value = false;
                 showTranslationModal.value = false;
@@ -1997,7 +2054,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 uploadDisclaimer, showUploadDisclaimerModal,
                 whatsNew, dismissWhatsNew,
                 customBanner, showBanner,
-                showAdvancedOptions, userTranscriptionLanguage, uploadLanguage, uploadMinSpeakers, uploadMaxSpeakers, uploadHotwords, uploadInitialPrompt, initialPromptTemplates, applyInitialPromptTemplate, showHintsPopover, hintsPopoverStyle, toggleHintsPopover, uploadTranscriptionModel, uploadPromptVariables, showPromptVariablesPanel, selectedPromptVariables, reprocessAvailableVariables, transcriptionModelOptions,
+                showAdvancedOptions, userTranscriptionLanguage, uploadLanguage, uploadMinSpeakers, uploadMaxSpeakers, uploadHotwords, uploadInitialPrompt, initialPromptTemplates, applyInitialPromptTemplate, showHintsPopover, hintsPopoverStyle, toggleHintsPopover, showMetaMorePopover, metaMorePopoverStyle, metaMoreItems, toggleMetaMorePopover, uploadTranscriptionModel, uploadPromptVariables, showPromptVariablesPanel, selectedPromptVariables, reprocessAvailableVariables, transcriptionModelOptions,
                 availableTags, selectedTagIds, uploadTagSearchFilter,
                 availableFolders, selectedFolderId, foldersEnabled, filterFolder, includeChildFolders,
 
@@ -2029,7 +2086,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 selectionMode, selectedRecordingIds, bulkActionInProgress,
 
                 // Modals
-                showEditModal, showDeleteModal, showEditTagsModal, selectedNewTagId, tagSearchFilter,
+                showDeleteModal, showEditTagsModal, selectedNewTagId, tagSearchFilter,
                 showReprocessModal, showResetModal, showSpeakerModal, speakerModalTab, speakerModalVideoCollapsed, toggleSpeakerModalVideo, showShareModal, showSharesListModal,
                 showTextEditorModal, showAsrEditorModal, asrEditorSession, asrEditorDirty, asrEditorRev, asrEditorSaving, asrEditorRegenerateSummary, showRegenerateSummaryModal, regenSummary, userSummaryPrompt, editingRecording, editingTranscriptionContent,
                 findReplace, availableSpeakers,
@@ -2740,6 +2797,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
 
             const uploadComposable = useUpload(state, utils);
+            // Deleting recordings frees storage: the recordings refused for a
+            // full storage are sent again (#744).
+            utils.onRecordingsDeleted = (ids) => {
+                chatThreads.drop(ids);
+                uploadComposable.retryQuotaBlockedUploads();
+            };
 
             // --- Inline tag/folder creation from the upload dialog ---
             // Opens the shared organizer modals (organizer-modals.js standalone
@@ -2785,7 +2848,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             watch(() => uploadQueue.value.filter(item => item.status === 'queued').length, (n, old) => {
                 if (n > (old || 0)) uploadDialogTab.value = 'upload';
             });
-            // A typed date outside 1900-2100, or a day that does not exist, is
+            // A typed date outside 1800-2100, or a day that does not exist, is
             // not sent (#631): the panel says so and does not count it.
             const dateRangeActive = computed(() => {
                 const r = filterDateRange.value || {};
@@ -2971,6 +3034,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 recordings,
                 availableFolders,
                 filterFolder,
+                foldersEnabled,
                 selectedRecording,
                 showToast,
                 setGlobalError
@@ -3001,7 +3065,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 t,
                 finalizeRecordingMerge: audioComposable.finalizeRecordingMerge,
                 fetchRecordingsPage: recordingsComposable.fetchRecordingsPage,
-                onRecordingsDeleted: (ids) => chatThreads.drop(ids),
+                onRecordingsDeleted: (ids) => utils.onRecordingsDeleted(ids),
                 searchQuery,
                 showArchivedRecordings
             });
@@ -3070,13 +3134,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                 seekAudioTo: uiComposable.seekAudioTo,
                 editingSummary, editingNotes, editingTitle, toggleEditTitle: uiComposable.toggleEditTitle,
                 filterByTag: recordingsComposable.filterByTag,
-                filterTags, filterSpeakers, filterDatePreset, filterDateRange, filterAudioRemoved,
-                filterNeedsTranscription, filterNeedsSummary, filterNeedsSpeakers,
                 parseServerInstant,
                 composerText: () => chatComposable.assistant.input,
                 locale: () => window.i18n?.getIntlLocale?.(),
             });
             const { phoneListOpen } = phoneLayoutComposable;
+
+            // The rules the themes and the phone layout ask by name
+            // (utils/recording-rules.js, utils/list-filters.js).
+            const recordingRulesComposable = useRecordingRules({
+                foldersEnabled, canDeleteRecordings, filterFolder, currentView, selectedRecording,
+            });
+            const listFiltersComposable = useListFilters({
+                searchQuery, filterTags, filterSpeakers, filterDatePreset, filterDateRange, filterTextQuery,
+                filterStarred, filterInbox, filterAudioRemoved, filterNeedsTranscription, filterNeedsSummary,
+                filterNeedsSpeakers, availableTags, availableSpeakers,
+            });
 
             // Recording ids in the order the sidebar shows them, for
             // Shift-click span selection.
@@ -3320,7 +3393,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Backend processing queue - recordings being processed on the server
             const backendProcessingRecordings = computed(() => {
-                return recordings.value.filter(r => ['PENDING', 'PROCESSING', 'SUMMARIZING', 'QUEUED'].includes(r.status));
+                return recordings.value.filter(r => isPipelineStatus(r.status));
             });
 
             // Job queue polling state
@@ -3418,9 +3491,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // Check if we have active items that need polling
             const hasActiveProcessing = computed(() => {
-                const completedStatuses = ['completed', 'failed', 'COMPLETED', 'FAILED'];
                 const hasActiveUploads = uploadQueue.value.some(item =>
-                    !completedStatuses.includes(item.status)
+                    !['completed', 'failed'].includes(item.status) && !isSettledStatus(item.status)
                 );
                 const hasActiveJobs = activeJobs.value.length > 0;
                 const hasProcessingRecordings = backendProcessingRecordings.value.length > 0;
@@ -3458,6 +3530,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     // "Processing". A FAILED stitch IS terminal (no transcribe
                     // follows), so only skip the completed case.
                     if (job.job_type === 'stitch' && job.job_status === 'completed') continue;
+                    // A sliced upload's deferred ingest is the same kind of step:
+                    // its transcribe job follows, so its completion is not the
+                    // recording's.
+                    if (job.job_type === 'ingest_upload' && job.job_status === 'completed') continue;
                     // A 'merge' job's completion means the concat finished: the
                     // merged recording now exists and (with delete_originals) the
                     // source recordings are gone, but a transcribe still follows.
@@ -3868,6 +3944,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                         canCancelUpload: canCancelUpload(upload),
                         queuePosition: null,
                         errorMessage: upload.status === 'failed' ? upload.error : null,
+                        // A recording refused for a full storage (#744)
+                        quotaBlocked: upload.status === 'failed' ? (upload.quotaBlocked || null) : null,
                         duplicateWarning: upload.duplicateWarning || null,
                         file: upload.file,
                         source: 'upload'
@@ -3915,7 +3993,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 let detail = label.detailKey ? t(label.detailKey) : '';
                 if (group === 'waiting' && fromUpload) stage = item.progressMessage || stage;
                 if (item.status === 'uploading' && item.serverProcessing) detail = t('progressQueue.detail.onServer');
-                const error = group !== 'failed' ? null : item.friendlyError
+                const quotaBlocked = group === 'failed' && !item.jobId && !!item.quotaBlocked;
+                const error = group !== 'failed' ? null : quotaBlocked
+                    ? { title: t('storageQuota.title'), text: item.errorMessage || '' }
+                    : item.friendlyError
                     // A cause that is not recognized is shown in the words of the server (a used-up
                     // budget, for example); the advice to reprocess says nothing about it
                     ? { title: item.friendlyError.title,
@@ -3938,6 +4019,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     canCancel: fromUpload ? !!item.canCancelUpload : !!item.canCancel,
                     canRetry: group === 'failed' && !!item.jobId,
                     canRemove: group === 'failed' || group === 'done',
+                    // Upload again and Save to Downloads (#744)
+                    quotaBlocked,
                 };
             };
 
@@ -4051,6 +4134,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             // An open panel stays when its last row is cleared (the empty state)
             const queuePopupShown = computed(() => showProcessingPopup.value || (!isPhoneLayout.value && queuePanelOpen.value));
             const queueStatusBar = computed(() => uiTheme.value === 'desk' && !isMobileScreen.value);
+            // The panel over the page while the list is collapsed
+            const queueFloatShown = computed(() => queuePlace.value === 'float' && queuePopupShown.value && queuePanelOpen.value);
             const queueIndicatorLabel = computed(() => `${t('progressQueue.title')}: ${queueParts.value.map(part => part.text).join(', ')}`);
 
             const toggleQueuePanel = () => {
@@ -4209,6 +4294,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 duplicatesModalData.value = duplicateInfo;
                 showDuplicatesModal.value = true;
             };
+
+            // The kept span and length of one entry of the copies dialog (#761)
+            const duplicateSpanLabel = (copy) => copySpanLabel(copy, { t: safeT, formatTime, formatDuration });
 
             const navigateToDuplicate = (id) => {
                 showDuplicatesModal.value = false;
@@ -4504,6 +4592,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         // loading.js did not load: the overlay of
                         // includes/loading_overlay.html is removed here.
                         window.__appLoaderHidden = true;
+                        if (typeof window.__speakrStartupDone === 'function') window.__speakrStartupDone();
                         document.documentElement.classList.remove('app-loading');
                         document.body.classList.remove('app-loading');
                         document.querySelectorAll('.app-loading-overlay').forEach((el) => el.remove());
@@ -5218,6 +5307,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 queueSummaryText,
                 queuePlace,
                 queuePanelOpen,
+                queueFloatShown,
                 queueStatusBar,
                 queueIndicatorLabel,
                 toggleQueuePanel,
@@ -5233,6 +5323,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 duplicatesModalData,
                 openDuplicatesModal,
                 navigateToDuplicate,
+                duplicateSpanLabel,
                 regenEdited, regenSourceLabel, regenSaveLabel, regenStartFromGroups, regenOptionLabel,
                 regenVariablesSetCount, regenCanRun, REGEN_MAX_PROMPT_LENGTH,
                 recordingDisclaimerHtml,
@@ -5327,6 +5418,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ...bulkSelectionComposable,
                 ...bulkOperationsComposable,
                 ...phoneLayoutComposable,
+                ...recordingRulesComposable,
+                ...listFiltersComposable,
                 ...shortcutsComposable,
 
                 // Inline tag/folder creation (upload dialog)
@@ -5364,10 +5457,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return window.i18n.tc(key, count, params);
     });
 
-    // The transcript pane of the segment editor (templates/components/asr-editor-pane.html).
-    app.component('asr-editor-pane', createAsrEditorPane());
-    // Its timeline (templates/components/asr-editor-timeline.html).
-    app.component('asr-editor-timeline', createAsrEditorTimeline());
+    // The transcript pane of the segment editor (templates/components/asr-editor-pane.html)
+    // and its timeline (templates/components/asr-editor-timeline.html). Their
+    // modules load when the editor first opens, as a chunk of their own in
+    // the bundle (#725, #727). A failed load is tried once more.
+    const onFirstUse = (loader) => Vue.defineAsyncComponent({
+        loader,
+        onError: (error, retry, fail, attempts) => (attempts <= 1 ? retry() : fail()),
+    });
+    app.component('asr-editor-pane', onFirstUse(
+        () => import('./modules/asr-editor/pane.js').then((m) => m.createAsrEditorPane())));
+    app.component('asr-editor-timeline', onFirstUse(
+        () => import('./modules/asr-editor/timeline.js').then((m) => m.createAsrEditorTimeline())));
 
     app.mount('#app');
 });

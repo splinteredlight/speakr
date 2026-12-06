@@ -379,6 +379,16 @@ def _trim_translation(recording, index_map, old_count, kept):
 
 # ---- the job -----------------------------------------------------------------------
 
+def _requester_may_edit(recording, params):
+    """Whether the user who asked for the trim may still edit the recording
+    (#751). An edit share can be revoked while the trim waits in the queue or
+    runs; the job then changes nothing. A job without the user is the owner's."""
+    from src.services.recording_access import EDIT, can
+    from src.models import User
+    user = db.session.get(User, params.get('user_id') or recording.user_id)
+    return user is not None and can(user, recording, EDIT)
+
+
 def run_trim_job(recording, params):
     """Cut the audio and the transcript of a queued trim (convert worker)."""
     params = params or {}
@@ -389,6 +399,9 @@ def run_trim_job(recording, params):
         # This job's commit happened before (the job runs again after a
         # crash), or the audio was replaced: nothing is cut twice
         current_app.logger.info(f"Trim of recording {recording.id}: the audio is no longer the one asked for; nothing to do")
+        return {'skipped': True}
+    if not _requester_may_edit(recording, params):
+        current_app.logger.info(f"Trim of recording {recording.id}: the user who asked may no longer edit it; nothing to do")
         return {'skipped': True}
 
     start, end, segments = check_range(recording, start, end)
@@ -431,6 +444,17 @@ def run_trim_job(recording, params):
         # The storage may be back on the next attempt; the recording is unchanged
         raise TrimError('trim_store_failed', permanent=False)
 
+    # The permission again, read anew: it can have ended during the cut
+    db.session.expire_all()
+    if not _requester_may_edit(recording, params):
+        current_app.logger.info(f"Trim of recording {recording.id}: the user who asked may no longer edit it; "
+                                f"the cut is discarded")
+        try:
+            storage.delete(stored.locator, missing_ok=True)
+        except Exception:
+            pass
+        return {'skipped': True}
+
     old_speakers = _speakers(segments)
     try:
         recording.audio_path = stored.locator
@@ -468,13 +492,14 @@ def run_trim_job(recording, params):
     summary_queued = False
     if params.get('regenerate_summary') and kept:
         from src.models import User
-        from src.services.job_queue import job_queue
-        from src.services.reprocessing import follow_up_summary_params
+        from src.services.reprocessing import follow_up_summary_after_edit
         user = db.session.get(User, params.get('user_id') or recording.user_id)
         if user is not None:
-            job_queue.enqueue(user_id=user.id, recording_id=recording.id, job_type='summarize',
-                              params=follow_up_summary_params(recording, user))
-            summary_queued = True
+            # The cut stays; on a processing recording the summary waits.
+            summary_queued, deferred = follow_up_summary_after_edit(recording, user)
+            if deferred:
+                current_app.logger.info(f"Trim of recording {recording.id}: the recording is processing; "
+                                        f"the summary is queued when the processing ends")
     if not summary_queued:
         try:
             from src.file_exporter import export_recording

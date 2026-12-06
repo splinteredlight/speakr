@@ -4,14 +4,112 @@ Before #412 the web routes, API v1 (single and batch) and the bulk action each
 had their own copy: some cleared the old transcript, summary and events and
 some did not, and the API skipped the status, audio and transcription checks.
 Every reprocess path now calls these functions, so the checks, the clearing
-and the resolved settings are the same on all of them. The routes keep their
-own access checks and response shapes.
+and the resolved settings are the same on all of them.
+
+Who may reprocess, and when, is decided here too (reprocess_error), for every
+path: the web reprocess and generate-summary routes, the web bulk action, and
+API v1 transcribe, summarize and batch transcribe.
+
+- Edit access to the recording is required. A user with view access only is
+  refused, and a recording the user cannot see is not found.
+- A recording that is processing or waiting to be processed is refused
+  (is_processing).
+- A bulk or batch request names at most MAX_BATCH_REPROCESS recordings.
+
+The routes keep their own error codes for a missing recording and for a
+refusal, and their own response shapes. A bulk or batch request skips a
+recording that is refused and names it in the reply with its code.
+
+An edit of the transcript or of the speaker names is refused while the
+transcription of this run will replace the stored transcript
+(transcript_edit_error).
+
+The work that follows a transcript keeps the access rule of its own route but
+is refused on a recording that is processing (is_processing) as well:
+speaker identification (view access), title regeneration and translation
+(edit access), and the summary that follows an edit. An edit of the
+transcript or of the speaker names on a SUMMARIZING recording is saved, so
+that the edit is never lost. Its follow-up summary is deferred
+(follow_up_summary_after_edit): it is recorded on the recording and queued
+when the processing ends (run_deferred_follow_up_summary, called by
+finish_processing), and the reply says so in summary_deferred. A summary job
+that starts after the edit reads the edited transcript, so it clears the
+deferred summary (clear_deferred_follow_up_summary), and a failure, a cancel,
+a reset or a new reprocess clears it as well.
+
+Every job a reprocess or an edit queues for a recording (transcription,
+summary, follow-up summary, translation) is queued by a function of this
+module; tests/test_reprocess_owner.py fails when another module queues one.
+tests/test_reprocess_rule.py drives every reprocess route through the same
+cases, and tests/test_reprocess_follow_ups.py the work that follows a
+transcript.
 """
 
+from src.services.recording_access import is_owner
 from src.database import db
 from src.models import Event
+from src.models.recording_status import IN_PROGRESS_STATUSES
 
-IN_PROGRESS = ('QUEUED', 'PROCESSING', 'SUMMARIZING')
+# Statuses of a recording with work under way or waiting
+# (src/models/recording_status.py)
+PROCESSING_STATUSES = IN_PROGRESS_STATUSES
+
+# Most recordings one bulk or batch reprocess may name
+MAX_BATCH_REPROCESS = 50
+
+# The job types queued only by this module. The processing pipeline queues
+# the summary and the translation that follow a new transcript itself.
+REPROCESS_JOB_TYPES = ('reprocess_transcription', 'reprocess_summary', 'summarize',
+                       'translate_transcription')
+
+
+def is_processing(recording):
+    """Whether the recording is being processed or waits to be."""
+    return recording.status in PROCESSING_STATUSES
+
+
+def transcript_edit_error(recording):
+    """'transcript_not_ready_for_edit' while an edit of the transcript or of
+    the speaker names would be overwritten, else None.
+
+    The transcription of this run replaces the stored transcript when it ends
+    (TRANSCRIPT_NOT_READY_STATUSES). Every route that edits a transcript or
+    its speaker names asks this after its access check and answers 400 with
+    the key. A recording that is SUMMARIZING may be edited; the summary the
+    edit asks for is deferred (follow_up_summary_after_edit).
+    """
+    from src.models.recording_status import TRANSCRIPT_NOT_READY_STATUSES
+    return 'transcript_not_ready_for_edit' if recording.status in TRANSCRIPT_NOT_READY_STATUSES else None
+
+
+def reprocess_error(recording, user, denied_key='recording_reprocess_denied',
+                    missing_key='recording_not_found'):
+    """None when user may reprocess recording now, else (error key, HTTP status).
+
+    recording may be None (an id that matched nothing). denied_key and
+    missing_key are the route's own codes for a refusal and a recording the
+    user cannot see.
+    """
+    from src.services.recording_access import NOT_FOUND, REPROCESS, refusal
+    refused = refusal(user, recording, REPROCESS)
+    if refused == NOT_FOUND:
+        return missing_key, 404
+    if refused:
+        return denied_key, 403
+    if is_processing(recording):
+        return 'recording_already_processing', 400
+    return None
+
+
+def batch_size_error(recording_ids):
+    """The api_error body of a bulk or batch request over the cap, else None.
+
+    The message names the cap (MAX_BATCH_REPROCESS).
+    """
+    if len(recording_ids) <= MAX_BATCH_REPROCESS:
+        return None
+    from src.utils.localization import api_error
+    return api_error('bulk_reprocess_limit', max=MAX_BATCH_REPROCESS)
 
 
 class ReprocessError(Exception):
@@ -32,6 +130,13 @@ class ReprocessError(Exception):
         return translate(f'server.apiError.{self.code}')
 
 
+def _require_reprocessable(recording, user):
+    """Raise ReprocessError when reprocess_error refuses the request."""
+    error = reprocess_error(recording, user)
+    if error:
+        raise ReprocessError(*error)
+
+
 def queue_transcription_reprocess(recording, user, overrides=None):
     """Clear the transcript, summary and events and queue a new transcription.
 
@@ -44,11 +149,10 @@ def queue_transcription_reprocess(recording, user, overrides=None):
     from src.services.storage import get_storage_service
     from src.services.transcription_defaults import resolve_transcription_params
 
+    _require_reprocessable(recording, user)
     if recording.audio_deleted_at or not recording.audio_path \
             or not get_storage_service().exists(recording.audio_path):
         raise ReprocessError('reprocess_audio_not_found', 404)
-    if recording.status in IN_PROGRESS:
-        raise ReprocessError('recording_already_processing', 400)
 
     # Settings first: a lookup that raises after the clearing below has
     # committed leaves a QUEUED recording with no job and no transcript,
@@ -63,6 +167,7 @@ def queue_transcription_reprocess(recording, user, overrides=None):
     recording.transcription = None
     recording.summary = None
     recording.clear_summary_prompt_used()
+    clear_deferred_follow_up_summary(recording)
     recording.status = 'QUEUED'
     Event.query.filter_by(recording_id=recording.id).delete()
     from src.services import audit
@@ -78,9 +183,8 @@ def queue_transcription_reprocess(recording, user, overrides=None):
         # recording FAILED, which the reprocess and reset routes accept.
         db.session.rollback()
         recording = db.session.get(type(recording), recording.id)
-        recording.status = 'FAILED'
-        from src.utils.error_formatting import sanitize_error_message
-        recording.error_message = sanitize_error_message(f'Could not queue reprocessing: {e}')
+        from src.services.recording_outcome import mark_failed
+        mark_failed(recording, f'Could not queue reprocessing: {e}')
         db.session.commit()
         raise ReprocessError('reprocess_queue_failed', 503) from e
 
@@ -119,7 +223,7 @@ def caller_summary_prompt(recording, user, custom_prompt, append):
     passed as the prompt that runs. A prompt the caller sends to replace the
     resolved one is used unchanged.
     """
-    if user is None or recording.user_id is None or recording.user_id == user.id:
+    if user is None or recording.user_id is None or is_owner(recording, user):
         return custom_prompt, append
     if custom_prompt and not append:
         return custom_prompt, append
@@ -149,8 +253,8 @@ def summary_prompt_used(recording, user, custom_prompt=None, prompt_mode='replac
     text = custom_prompt.strip() if isinstance(custom_prompt, str) and custom_prompt.strip() else None
     mode = (prompt_mode or 'replace').strip().lower() if isinstance(prompt_mode, str) else 'replace'
     replacing = bool(text) and mode != 'append'
-    is_owner = user is None or recording.user_id is None or recording.user_id == user.id
-    if not replacing and is_owner:
+    owns = user is None or recording.user_id is None or is_owner(recording, user)
+    if not replacing and owns:
         return None
     base, source, supplier = resolve_summary_prompt_detail(recording, user)
     if replacing and not same_prompt(text, base):
@@ -186,19 +290,20 @@ def queue_summary_reprocess(recording, user, custom_prompt=None, prompt_mode='re
 
     custom_prompt, prompt_mode and additional_instructions are read by
     summary_prompt_params. prompt_variables, when given, replace the
-    recording's template variables (sanitised as at upload).
+    recording's template variables (sanitised as at upload). job_type is
+    'summarize' for the web generate-summary route, which has always queued
+    that type.
     """
     from src.services import llm_config
     from src.services.job_queue import job_queue
     from src.utils.error_formatting import is_transcription_error
     from src.utils.prompt_variables import sanitize_variable_values
 
+    _require_reprocessable(recording, user)
     if not recording.transcription or len(recording.transcription.strip()) < 10:
         raise ReprocessError('no_transcription_for_summary', 400)
     if is_transcription_error(recording.transcription):
         raise ReprocessError('summary_blocked_transcription_failed', 400)
-    if recording.status in ('PROCESSING', 'SUMMARIZING'):
-        raise ReprocessError('recording_already_processing', 400)
     if not llm_config.is_configured('text'):
         raise ReprocessError('summary_llm_not_configured', 503)
 
@@ -213,6 +318,7 @@ def queue_summary_reprocess(recording, user, custom_prompt=None, prompt_mode='re
 
     recording.summary = None
     recording.clear_summary_prompt_used()
+    clear_deferred_follow_up_summary(recording)
     Event.query.filter_by(recording_id=recording.id).delete()
     from src.services import audit
     audit.record_in_tx('recording.reprocessed', recording=recording, details={'kind': 'summary'})
@@ -227,3 +333,91 @@ def queue_summary_reprocess(recording, user, custom_prompt=None, prompt_mode='re
     }
     return job_queue.enqueue(user_id=user.id, recording_id=recording.id, job_type=job_type, params=params,
                              restore_state=restore_state)
+
+
+def queue_follow_up_summary(recording, user):
+    """Queue the summary that follows an edit of the transcript. Returns the job id.
+
+    New speaker names, an edited transcript and a trim ask for it with
+    regenerate_summary. The edit itself checks access; the summary keeps the
+    form of the current one (follow_up_summary_params). A recording that is
+    processing is refused with ReprocessError (recording_already_processing).
+    """
+    from src.services.job_queue import job_queue
+    if is_processing(recording):
+        raise ReprocessError('recording_already_processing')
+    return job_queue.enqueue(user_id=user.id, recording_id=recording.id, job_type='summarize',
+                             params=follow_up_summary_params(recording, user))
+
+
+def follow_up_summary_after_edit(recording, user):
+    """Queue the summary that follows a saved edit, or defer it.
+
+    The edit is committed before this is called and stays saved either way.
+    Returns (True, None) when the summary is queued. On a recording that is
+    processing the summary is recorded (follow_up_summary_user_id) and
+    queued when the processing ends; the return is then (False, body), body
+    being the api_error body of summary_follow_up_deferred for the reply
+    (summary_deferred).
+    """
+    try:
+        queue_follow_up_summary(recording, user)
+    except ReprocessError:
+        recording.follow_up_summary_user_id = user.id
+        db.session.commit()
+        from src.utils.localization import api_error
+        return False, api_error('summary_follow_up_deferred')
+    return True, None
+
+
+def clear_deferred_follow_up_summary(recording):
+    """Drop a deferred follow-up summary; the caller commits.
+
+    Called when a summary job starts (it reads the edited transcript), and on
+    a failure, a cancel, a reset or a new reprocess of the recording.
+    """
+    if recording is not None and recording.follow_up_summary_user_id is not None:
+        recording.follow_up_summary_user_id = None
+
+
+def run_deferred_follow_up_summary(recording_id):
+    """Queue the follow-up summary an edit deferred, once the processing has ended.
+
+    Called at the end of finish_processing. Nothing happens without a
+    deferred summary. The user who asked must still have edit access, as for
+    a trim that waited in the queue; otherwise the summary is dropped. A
+    recording that is processing again keeps it for the next end of
+    processing. Returns the job id, or None.
+    """
+    from src.services.recording_access import REPROCESS, can
+    from src.models import Recording, User
+    recording = db.session.get(Recording, recording_id)
+    if recording is None or recording.follow_up_summary_user_id is None:
+        return None
+    if is_processing(recording):
+        return None
+    user = db.session.get(User, recording.follow_up_summary_user_id)
+    recording.follow_up_summary_user_id = None
+    db.session.commit()
+    if user is None or not can(user, recording, REPROCESS):
+        return None
+    return queue_follow_up_summary(recording, user)
+
+
+def queue_translation(recording, user, target_language=None):
+    """Queue a translation of the transcript. Returns the job id.
+
+    target_language None: the job resolves the user's language. The route
+    checks access, the transcript and the language first. A recording that
+    is processing is refused with ReprocessError (recording_already_processing).
+    """
+    from src.services import audit
+    from src.services.job_queue import job_queue
+    if is_processing(recording):
+        raise ReprocessError('recording_already_processing')
+    params = {'user_id': user.id}
+    if target_language:
+        params['target_language'] = target_language
+    audit.record_in_tx('recording.reprocessed', recording=recording, details={'kind': 'translation'})
+    return job_queue.enqueue(user_id=user.id, recording_id=recording.id,
+                             job_type='translate_transcription', params=params)

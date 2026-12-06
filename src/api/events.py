@@ -8,9 +8,9 @@ from flask import Blueprint, jsonify, current_app, make_response
 from flask_login import login_required, current_user
 from werkzeug.utils import secure_filename
 
+from src.services.recording_access import has_recording_access
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import Event, Recording
 from src.utils.route_errors import internal_error
 from src.services.calendar import generate_ics_content
 from src.services import audit
@@ -20,15 +20,13 @@ from src.utils.localization import api_error
 events_bp = Blueprint('events', __name__)
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_events_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -143,10 +141,5 @@ def delete_event(event_id):
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_INTERNAL_SHARING', 'ENABLE_AUTO_DELETION')

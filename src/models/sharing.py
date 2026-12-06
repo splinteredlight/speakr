@@ -118,109 +118,42 @@ class InternalShare(db.Model):
         }
 
     @staticmethod
-    def get_user_max_permissions(recording, user):
-        """
-        Get the maximum permissions a user can grant for a recording.
-
-        Args:
-            recording: Recording object
-            user: User object attempting to share
-
-        Returns:
-            Dict with 'can_edit' and 'can_reshare' boolean flags
-        """
-        # Owner has unlimited permissions
-        if recording.user_id == user.id:
-            return {'can_edit': True, 'can_reshare': True}
-
-        # Get user's share for this recording
-        user_share = InternalShare.query.filter_by(
-            recording_id=recording.id,
-            shared_with_user_id=user.id
-        ).first()
-
-        if not user_share:
-            # User has no access
-            return {'can_edit': False, 'can_reshare': False}
-
-        # User can only grant what they have
-        return {
-            'can_edit': user_share.can_edit,
-            'can_reshare': user_share.can_reshare
-        }
-
-    @staticmethod
-    def validate_reshare_permissions(recording, grantor_user, requested_permissions):
-        """
-        Validate that a user can grant the requested permissions.
-
-        Args:
-            recording: Recording object being shared
-            grantor_user: User attempting to share (current_user)
-            requested_permissions: Dict with 'can_edit' and 'can_reshare' flags
-
-        Returns:
-            Tuple of (is_valid: bool, error code: str or None); the code is a
-            server.apiError key (#477)
-        """
-        # Owner can grant anything
-        if recording.user_id == grantor_user.id:
-            return True, None
-
-        # Get grantor's permissions
-        max_permissions = InternalShare.get_user_max_permissions(recording, grantor_user)
-
-        # Validate edit permission
-        if requested_permissions.get('can_edit', False) and not max_permissions['can_edit']:
-            return False, 'reshare_edit_not_permitted'
-
-        # Validate reshare permission
-        if requested_permissions.get('can_reshare', False) and not max_permissions['can_reshare']:
-            return False, 'reshare_reshare_not_permitted'
-
-        return True, None
-
-    @staticmethod
     def find_downstream_shares(recording_id, user_id):
         """
-        Find all shares created by a specific user for a recording.
-        Used for cascade revocation.
+        Find every share of a recording that reaches people through a user:
+        the shares the user created, the shares their recipients created, and
+        so on down the whole reshare chain (#740). Used for cascade revocation.
+
+        A user receives a recording through at most one share (the unique
+        constraint above), so once that share is revoked nobody further down
+        the chain keeps another path to the recording. The recording owner is
+        never followed: the owner keeps access without a share.
 
         Args:
             recording_id: ID of the recording
-            user_id: ID of the user whose downstream shares to find
+            user_id: ID of the user losing access
 
         Returns:
-            List of InternalShare objects
+            List of InternalShare objects, nearest first
         """
-        return InternalShare.query.filter_by(
-            recording_id=recording_id,
-            owner_id=user_id
-        ).all()
-
-    @staticmethod
-    def has_alternate_access_path(recording_id, user_id, excluding_grantor_id=None):
-        """
-        Check if a user has alternate access to a recording through other shares.
-        Used to prevent cascade revocation when user has multiple access paths (diamond pattern).
-
-        Args:
-            recording_id: ID of the recording
-            user_id: ID of the user to check
-            excluding_grantor_id: Exclude shares from this grantor (the one being revoked)
-
-        Returns:
-            Boolean - True if user has alternate access path
-        """
-        query = InternalShare.query.filter(
-            InternalShare.recording_id == recording_id,
-            InternalShare.shared_with_user_id == user_id
-        )
-
-        if excluding_grantor_id is not None:
-            query = query.filter(InternalShare.owner_id != excluding_grantor_id)
-
-        return query.count() > 0
+        from src.models.recording import Recording
+        recording_owner_id = db.session.query(Recording.user_id).filter(
+            Recording.id == recording_id).scalar()
+        found = []
+        seen_users = {user_id, recording_owner_id}
+        frontier = [user_id]
+        while frontier:
+            level = InternalShare.query.filter(
+                InternalShare.recording_id == recording_id,
+                InternalShare.owner_id.in_(frontier),
+            ).order_by(InternalShare.id).all()
+            frontier = []
+            for share in level:
+                found.append(share)
+                if share.shared_with_user_id not in seen_users:
+                    seen_users.add(share.shared_with_user_id)
+                    frontier.append(share.shared_with_user_id)
+        return found
 
 
 class SharedRecordingState(db.Model):
@@ -269,8 +202,5 @@ class SharedRecordingState(db.Model):
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "SHOW_USERNAMES_IN_UI": ('show_usernames_in_ui', 'SHOW_USERNAMES_IN_UI', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'SHOW_USERNAMES_IN_UI')

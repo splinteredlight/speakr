@@ -13,6 +13,13 @@ class ProcessingJob(db.Model):
     """Database model for tracking background processing jobs."""
 
     __tablename__ = 'processing_job'
+    # For the Jobs tab of the admin page (src/services/admin_jobs.py): the
+    # counts by state and queue, and the "since" and "last 24 hours" filters
+    # on the end time. Startup migration 0012 adds both to existing databases.
+    __table_args__ = (
+        db.Index('ix_processing_job_status_type', 'status', 'job_type'),
+        db.Index('ix_processing_job_completed_at', 'completed_at'),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
@@ -30,6 +37,10 @@ class ProcessingJob(db.Model):
     # Error tracking
     error_message = db.Column(db.Text, nullable=True)
     retry_count = db.Column(db.Integer, default=0, nullable=False)
+    # A job re-queued after a transient failure is not claimed before this
+    # time (UTC), so the next attempt waits a delay that grows with each
+    # attempt (#756). Cleared when a worker claims the job.
+    retry_after_at = db.Column(db.DateTime, nullable=True)
 
     # Track if this is a new upload (vs reprocessing) - for cleanup on failure
     is_new_upload = db.Column(db.Boolean, default=False, nullable=False)
@@ -101,13 +112,14 @@ class ProcessingJob(db.Model):
         }
 
     # Job types a cancel is refused for: the audio of the recording does not
-    # exist until the job has assembled it.
-    NOT_CANCELABLE = ('stitch', 'merge')
+    # exist until the job has assembled or ingested it.
+    NOT_CANCELABLE = ('stitch', 'merge', 'ingest_upload')
 
     # The step a running job of each type is in when its worker reported none.
     _DEFAULT_STAGES = {
         'convert': 'converting',
         'stitch': 'assembling',
+        'ingest_upload': 'assembling',
         'merge': 'joining',
         'transcribe': 'transcribing',
         'reprocess_transcription': 'transcribing',

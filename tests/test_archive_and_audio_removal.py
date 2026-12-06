@@ -131,6 +131,16 @@ def test_search_still_finds_archived_recordings(ctx):
     assert rec.id in _ids(c, q=rec.title)
 
 
+def test_search_still_finds_an_archived_recording_shared_with_me(ctx):
+    owner, other = _user(), _user()
+    rec = _rec(owner, title=f"Shared zebra review {uuid.uuid4().hex[:6]}")
+    _share(rec, owner, other)
+    c = _client(other)
+    c.post(f'/recording/{rec.id}/toggle_archive')
+    assert rec.id not in _ids(c)
+    assert rec.id in _ids(c, q=rec.title)
+
+
 def test_rows_with_null_archive_flag_stay_visible(ctx):
     user = _user()
     rec = _rec(user)
@@ -213,7 +223,7 @@ def test_delete_audio_refusals(ctx):
         assert _client(owner).post(f'/recording/{busy.id}/delete_audio').status_code == 409
         assert _client(owner).post(f'/recording/{done.id}/delete_audio').status_code == 200
         assert _client(owner).post(f'/recording/{done.id}/delete_audio').status_code == 409
-        with patch("src.api.recordings.USERS_CAN_DELETE", False):
+        with patch("src.services.recording_deletion.users_can_delete", return_value=False):
             assert _client(owner).post(f'/recording/{busy.id}/delete_audio').status_code == 403
     storage.delete.assert_called_once()
 
@@ -302,7 +312,7 @@ def test_null_owner_delete_audio_hides_the_transcript(ctx):
     rec, stranger = _ownerless(), _user()
     storage = _fake_storage()
     with patch("src.services.retention.get_storage_service", return_value=storage), \
-            patch("src.api.recordings.USERS_CAN_DELETE", True):
+            patch("src.services.recording_deletion.users_can_delete", return_value=True):
         r = _client(stranger).post(f'/recording/{rec.id}/delete_audio')
     assert r.status_code == 404
     assert r.get_json()["code"] == "recording_not_found"
@@ -315,7 +325,7 @@ def test_null_owner_delete_audio_hides_the_transcript(ctx):
 def test_null_owner_delete_and_bulk_leave_the_row(ctx):
     rec, stranger = _ownerless(), _user()
     client = _client(stranger)
-    with patch("src.api.recordings.USERS_CAN_DELETE", True):
+    with patch("src.services.recording_deletion.users_can_delete", return_value=True):
         assert client.delete(f'/recording/{rec.id}').status_code == 404
         r = client.delete('/api/recordings/bulk', json={"recording_ids": [rec.id]})
     assert r.status_code == 200

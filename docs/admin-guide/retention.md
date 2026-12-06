@@ -84,6 +84,11 @@ Individual tags can protect recordings from auto-deletion entirely.
 - Tag "Daily Standups": 14 days (shorter than global)
 - Tag "Legal" with protection enabled: Never deleted (permanent)
 
+### 4. Folder Protection
+A folder can protect its recordings from auto-deletion (**Protection** in the folder settings, or `retention_days: -1` through the API). A recording in such a folder is never deleted by retention, whatever its age, tags or the global period. The protection also holds while the administrator has turned folders off (`enable_folders`), because a deletion cannot be undone.
+
+A folder's retention period in days is stored but not applied yet: auto-deletion uses the global period and tag periods only.
+
 ## Protecting Recordings from Deletion
 
 1. Go to **Account settings** → **Tags** tab
@@ -363,7 +368,7 @@ The system enforces policy without requiring anyone to remember the rules. Tag c
 
 Audio files are large - a one-hour meeting might be 50-100MB. Transcriptions are text - the same meeting might be 10-20KB. Audio-only deletion mode keeps the valuable searchable text while reclaiming storage.
 
-Run audio-only deletion with a 90-day retention. Recordings older than 90 days lose their audio but remain fully searchable. You can still use Inquire Mode to find information, read transcripts, review summaries, and see notes. You just can't play the original audio. For most use cases, that's fine - once you've extracted the information into text, the audio serves no purpose.
+Run audio-only deletion with a 90-day retention. Recordings older than 90 days lose their audio but remain fully searchable. You can still use Ask Ambrose to find information, read transcripts, review summaries, and see notes. You just can't play the original audio. For most use cases, that's fine - once you've extracted the information into text, the audio serves no purpose.
 
 This approach lets you keep years of searchable conversation history without accumulating terabytes of audio files.
 

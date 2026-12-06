@@ -62,7 +62,6 @@
     <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
     <title>Speakr</title>
     <!-- All dependencies bundled locally for offline support -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/css/easymde.min.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/css/fontawesome.min.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css', v=app_version) }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/primitives.css', v=app_version) }}">
@@ -89,7 +88,6 @@
     <script src="{{ url_for('static', filename='vendor/js/purify.min.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/markdown-safe.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/safe-html.js', v=app_version) }}"></script>
-    <script src="{{ url_for('static', filename='vendor/js/easymde.min.js', v=app_version) }}"></script>
     <script src="{{ url_for('static', filename='js/timezone-sync.js', v=app_version) }}" defer></script>
 </head>
 <body class="h-full bg-[var(--bg-primary)] text-[var(--text-primary)] transition-colors duration-300">
@@ -151,7 +149,6 @@
         {% with ui_slot = 'status-area' %}{% include 'themes/slot.html' %}{% endwith %}
 
         <!-- Modals -->
-        {% include 'modals/edit-modal.html' %}
         {% include 'modals/delete-modal.html' %}
         {% include 'modals/delete-audio-modal.html' %}
         {% include 'modals/edit-tags-modal.html' %}
@@ -252,7 +249,9 @@
     <!-- Shared tag/folder modal driver (standalone creation mode) -->
     <script src="{{ url_for('static', filename='js/organizer-modals.js', v=app_version) }}"></script>
 
-    <!-- Vue.js Application Script -->
-    <script type="module" src="{{ url_for('static', filename='js/app.modular.js', v=app_version) }}"></script>
+    <!-- Vue.js Application Script: the bundle of static/dist when it is built,
+         else the source module (src/utils/js_bundle.py) -->
+    {{ js_module_preload('app.modular.js') }}
+    <script type="module" src="{{ js_module_url('app.modular.js') }}"></script>
 </body>
 </html>

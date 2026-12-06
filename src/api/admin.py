@@ -13,11 +13,13 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 from flask_login import login_required, current_user, login_user
 
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import (Group, GroupMembership, InternalShare, PermissionGrant,
+                        ProcessingJob, Recording, SystemSetting, TranscriptChunk,
+                        User)
+from src.models.recording_status import RUNNING_STATUSES, WAITING_STATUSES
 from src.utils.route_errors import internal_error
 from src.utils.localization import translate, api_error
-from src.utils.request_body import (DB_INT_MAX, flag_fields, id_args_error, int_args_error, is_int,
+from src.utils.request_body import (DB_INT_MAX, bool_field, flag_fields, id_args_error, int_args_error, is_int,
                                     json_object_body)
 from src.utils.search import contains_pattern, LIKE_ESCAPE
 from src.services.retention import (is_recording_exempt_from_deletion, get_retention_days_for_recording,
@@ -25,6 +27,7 @@ from src.services.retention import (is_recording_exempt_from_deletion, get_reten
 from src.services.embeddings import EMBEDDINGS_AVAILABLE, process_recording_chunks
 from src.services.token_tracking import token_tracker
 from src.services.transcription_tracking import transcription_tracker
+from src.services import budget as budget_owner
 from src.services.storage_quota import default_quota_mb
 from src.services import audit, llm_config, login_lock
 from src.auth.permissions import CREATE_GROUPS, set_user_grant, user_has_grant
@@ -38,15 +41,13 @@ admin_bp = Blueprint('admin', __name__)
 ENABLE_INQUIRE_MODE = os.environ.get('ENABLE_INQUIRE_MODE', 'false').lower() == 'true'
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_admin_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -327,17 +328,11 @@ def admin_get_users():
                 PermissionGrant.user_id.in_(page_ids)).all()
         }
 
+    # The month's usage of the page's users, in two queries
+    summaries = budget_owner.usage_summaries(users)
     for user in users:
         recordings_count = counts_by_uid.get(user.id, 0)
         storage_used = sizes_by_uid.get(user.id) or 0
-
-        # Get current month token usage
-        current_usage = token_tracker.get_monthly_usage(user.id)
-        usage_percentage = (current_usage / user.monthly_token_budget * 100) if user.monthly_token_budget else 0
-
-        # Get current month transcription usage
-        current_transcription_usage = transcription_tracker.get_monthly_usage(user.id)
-        transcription_usage_percentage = (current_transcription_usage / user.monthly_transcription_budget * 100) if user.monthly_transcription_budget else 0
 
         user_data.append({
             'id': user.id,
@@ -348,14 +343,8 @@ def admin_get_users():
             'recordings_count': recordings_count,
             'storage_used': storage_used,
             'storage_quota_mb': user.storage_quota_mb,
-            'monthly_token_budget': user.monthly_token_budget,
-            'current_token_usage': current_usage,
-            'token_usage_percentage': round(usage_percentage, 1),
-            'monthly_transcription_budget': user.monthly_transcription_budget,
-            'monthly_transcription_budget_minutes': (user.monthly_transcription_budget // 60) if user.monthly_transcription_budget else None,
-            'current_transcription_usage': current_transcription_usage,
-            'current_transcription_usage_minutes': current_transcription_usage // 60,
-            'transcription_usage_percentage': round(transcription_usage_percentage, 1),
+            'storage_level': _storage_level(storage_used, user.storage_quota_mb),
+            **_budget_usage_fields(summaries[user.id]),
             'login_locked': user.id in locked_ids,
             'create_groups_granted': user.id in create_groups_ids,
         })
@@ -464,14 +453,8 @@ def admin_add_user():
         'recordings_count': 0,
         'storage_used': 0,
         'storage_quota_mb': new_user.storage_quota_mb,
-        'monthly_token_budget': new_user.monthly_token_budget,
-        'current_token_usage': 0,
-        'token_usage_percentage': 0,
-        'monthly_transcription_budget': new_user.monthly_transcription_budget,
-        'monthly_transcription_budget_minutes': (new_user.monthly_transcription_budget // 60) if new_user.monthly_transcription_budget else None,
-        'current_transcription_usage': 0,
-        'current_transcription_usage_minutes': 0,
-        'transcription_usage_percentage': 0
+        'storage_level': _storage_level(0, new_user.storage_quota_mb),
+        **_budget_usage_fields(budget_owner.usage_summary(new_user)),
     }), 201
 
 
@@ -596,14 +579,6 @@ def admin_update_user(user_id):
     recordings_count = len(user.recordings)
     storage_used = sum(r.file_size for r in user.recordings if r.file_size and not r.audio_deleted_at) or 0
 
-    # Get current month token usage
-    current_usage = token_tracker.get_monthly_usage(user.id)
-    usage_percentage = (current_usage / user.monthly_token_budget * 100) if user.monthly_token_budget else 0
-
-    # Get current month transcription usage
-    current_transcription_usage = transcription_tracker.get_monthly_usage(user.id)
-    transcription_usage_percentage = (current_transcription_usage / user.monthly_transcription_budget * 100) if user.monthly_transcription_budget else 0
-
     return jsonify({
         'id': user.id,
         'username': user.username,
@@ -614,14 +589,8 @@ def admin_update_user(user_id):
         'recordings_count': recordings_count,
         'storage_used': storage_used,
         'storage_quota_mb': user.storage_quota_mb,
-        'monthly_token_budget': user.monthly_token_budget,
-        'current_token_usage': current_usage,
-        'token_usage_percentage': round(usage_percentage, 1),
-        'monthly_transcription_budget': user.monthly_transcription_budget,
-        'monthly_transcription_budget_minutes': (user.monthly_transcription_budget // 60) if user.monthly_transcription_budget else None,
-        'current_transcription_usage': current_transcription_usage,
-        'current_transcription_usage_minutes': current_transcription_usage // 60,
-        'transcription_usage_percentage': round(transcription_usage_percentage, 1),
+        'storage_level': _storage_level(storage_used, user.storage_quota_mb),
+        **_budget_usage_fields(budget_owner.usage_summary(user)),
         'login_locked': bool(login_lock.locked_user_ids([user.id]))
     })
 
@@ -787,6 +756,29 @@ def _budget_fields(data):
                 code = 'invalid_token_budget' if field == 'monthly_token_budget' else 'invalid_transcription_budget'
                 return None, (jsonify(api_error(code)), 400)
     return values, None
+
+
+def _budget_usage_fields(summary):
+    """The budget and usage fields of a user in the admin user list and
+    dialog, from budget.usage_summary. A percentage is null without a budget."""
+    tokens, transcription = summary['tokens'], summary['transcription']
+    return {
+        'monthly_token_budget': tokens['limit'],
+        'current_token_usage': tokens['used'],
+        'token_usage_percentage': tokens['percentage'],
+        'token_level': tokens['level'],
+        'monthly_transcription_budget': transcription['limit'],
+        'monthly_transcription_budget_minutes': transcription['limit_minutes'],
+        'current_transcription_usage': transcription['used'],
+        'current_transcription_usage_minutes': transcription['used_minutes'],
+        'transcription_usage_percentage': transcription['percentage'],
+        'transcription_level': transcription['level'],
+    }
+
+
+def _storage_level(used_bytes, quota_mb):
+    """The colour level of a user's storage against the quota."""
+    return budget_owner.meter_level(used_bytes, quota_mb * 1024 * 1024 if quota_mb else None)
 
 
 # --- Audit log ---------------------------------------------------------------
@@ -992,10 +984,10 @@ def admin_get_stats():
     
     # Get recordings by status
     completed_recordings = Recording.query.filter_by(status='COMPLETED').count()
-    processing_recordings = Recording.query.filter(Recording.status.in_(['PROCESSING', 'SUMMARIZING'])).count()
+    processing_recordings = Recording.query.filter(Recording.status.in_(RUNNING_STATUSES)).count()
     transcribing_recordings = Recording.query.filter_by(status='PROCESSING').count()
     summarizing_recordings = Recording.query.filter_by(status='SUMMARIZING').count()
-    pending_recordings = Recording.query.filter_by(status='PENDING').count()
+    pending_recordings = Recording.query.filter(Recording.status.in_(WAITING_STATUSES)).count()
     failed_recordings = Recording.query.filter_by(status='FAILED').count()
     audio_removed_recordings = Recording.query.filter(Recording.audio_deleted_at.isnot(None)).count()
     archived_recordings = Recording.query.filter(Recording.is_archived.is_(True)).count()
@@ -1056,13 +1048,11 @@ def admin_get_stats():
     # AI requests this month: every model call except embeddings (chat,
     # summaries, titles, events, speakers, Inquire). It replaces a "total
     # queries" figure that was a hard-coded 0.
-    from datetime import date as _date
     from src.models import TokenUsage
-    from src.services.token_tracking import token_tracker
-    month_start = _date.today().replace(day=1)
+    month_start, next_month = budget_owner.month_bounds()
     ai_requests_month = sum(
         int(n or 0) for op, n in db.session.query(TokenUsage.operation_type, db.func.sum(TokenUsage.request_count))
-        .filter(TokenUsage.date >= month_start).group_by(TokenUsage.operation_type)
+        .filter(TokenUsage.date >= month_start, TokenUsage.date < next_month).group_by(TokenUsage.operation_type)
         if not token_tracker.is_embedding_op(op))
     
     return jsonify({
@@ -1093,7 +1083,214 @@ def admin_get_stats_overview():
     return jsonify(build_overview(request.args.get('days', 30, type=int)))
 
 
+# --- Jobs tab ---
+#
+# The background jobs of every account, for full administrators. The list,
+# the overview and their rules: src/services/admin_jobs.py. The actions and
+# who may take them: src/services/job_actions.py, shared with the owner's
+# routes in src/api/recordings.py.
+
+def _job_action_answer(outcome):
+    """The answer to an action on one job: the job as a row of the list
+    (None when it is gone), or the api_error of a refusal."""
+    from src.services import admin_jobs
+    if not outcome.ok:
+        return jsonify(api_error(outcome.error)), outcome.status
+    return jsonify({
+        'success': True,
+        'result': outcome.result,
+        'recording_deleted': outcome.recording_deleted,
+        'message': outcome.message,
+        'job': admin_jobs.job_row(outcome.job_id),
+    }), outcome.status
+
+
+def _bulk_answer(result):
+    from src.utils.localization import skipped_entry
+    return jsonify({
+        'success': True,
+        'action': result.action,
+        'done': result.done,
+        'skipped': [skipped_entry(job_id, code) for job_id, code in result.skipped],
+    })
+
+
+@admin_bp.route('/admin/jobs', methods=['GET'])
+@login_required
+def admin_jobs_list():
+    """One page of the jobs of every account, filtered, counted and ordered
+    in SQL. Query: status, queue, job_type, user_id, q, since, page,
+    per_page (at most 100). Unknown values are ignored."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    filters = admin_jobs.parse_filters(request.args)
+    return jsonify(admin_jobs.list_page(filters, request.args.get('page', 1),
+                                        request.args.get('per_page', admin_jobs.DEFAULT_PER_PAGE)))
+
+
+@admin_bp.route('/admin/jobs/overview', methods=['GET'])
+@login_required
+def admin_jobs_overview():
+    """One card per queue: running, waiting, the oldest wait, the failures
+    of the last 24 hours and the state of the queue."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    return jsonify(admin_jobs.overview())
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>', methods=['GET'])
+@login_required
+def admin_job_details(job_id):
+    """One job with its timeline and the other jobs of its recording."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs
+    found = admin_jobs.details(job_id)
+    if found is None:
+        return jsonify(api_error('job_not_found')), 404
+    return jsonify({'job': found})
+
+
+def _job_action(action, job_id):
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    try:
+        return _job_action_answer(action(job_id, current_user, admin=True))
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin job action on job {job_id} failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/retry', methods=['POST'])
+@login_required
+@audit.emits('admin.job.retried')
+def admin_job_retry(job_id):
+    """Queue a failed job again, as its owner's Retry does."""
+    from src.services import job_actions
+    return _job_action(job_actions.retry, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/retry-now', methods=['POST'])
+@login_required
+@audit.emits('admin.job.retried')
+def admin_job_retry_now(job_id):
+    """Let a job that waits for its next attempt start at the next free worker."""
+    from src.services import job_actions
+    return _job_action(job_actions.retry_now, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>/cancel', methods=['POST'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.canceled')
+def admin_job_cancel(job_id):
+    """Cancel a waiting or running job."""
+    from src.services import job_actions
+    return _job_action(job_actions.cancel, job_id)
+
+
+@admin_bp.route('/admin/jobs/<int:job_id>', methods=['DELETE'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.canceled', 'admin.job.deleted')
+def admin_job_delete(job_id):
+    """As DELETE on the owner's route: a waiting or running job is canceled,
+    an ended one removed (a failed new upload with its recording)."""
+    from src.services import job_actions
+    return _job_action(job_actions.cancel_or_delete, job_id)
+
+
+@admin_bp.route('/admin/jobs/bulk', methods=['POST'])
+@login_required
+@audit.emits('recording.job.canceled', 'admin.job.retried', 'admin.job.canceled', 'admin.job.deleted')
+def admin_jobs_bulk():
+    """One action on up to 100 jobs: {"action": retry | retry_now | cancel |
+    delete, "ids": [...]}. Each job by the rules of one job; the answer lists
+    the jobs done and the jobs skipped with the reason."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import job_actions
+    from src.utils.request_body import is_int_list
+    data, error = json_object_body()
+    if error:
+        return error
+    action = data.get('action')
+    if action not in job_actions.BULK_ACTIONS:
+        return jsonify(api_error('job_bulk_action_invalid')), 400
+    ids = data.get('ids')
+    if not is_int_list(ids) or not ids or len(ids) > job_actions.BULK_LIMIT:
+        return jsonify(api_error('job_bulk_ids_invalid', limit=job_actions.BULK_LIMIT)), 400
+    try:
+        return _bulk_answer(job_actions.bulk(action, ids, current_user, admin=True))
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin bulk job action failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
+@admin_bp.route('/admin/jobs/clear', methods=['POST'])
+@login_required
+@audit.emits('admin.jobs.cleared', 'admin.job.retried')
+def admin_jobs_clear():
+    """The completed or failed jobs of the filtered list, all at once:
+    {"status": completed | failed, "filters": {queue, job_type, user_id, q,
+    since}}. With "action": "retry" (status failed) each one is retried
+    instead, and "temporary_only": true limits that to the failures after a
+    temporary error."""
+    if not current_user.is_admin:
+        return jsonify(api_error('unauthorized')), 403
+    from src.services import admin_jobs, job_actions
+    from dataclasses import replace
+    data, error = json_object_body()
+    if error:
+        return error
+    status = data.get('status')
+    action = data.get('action', 'clear')
+    if status not in job_actions.CLEARABLE or action not in ('clear', 'retry') \
+            or (action == 'retry' and status != 'failed'):
+        return jsonify(api_error('job_clear_status_invalid')), 400
+    temporary_only, flag_error = bool_field(data, 'temporary_only', False, 'invalid_boolean_flag')
+    if flag_error:
+        return flag_error
+    raw = data.get('filters')
+    filters = admin_jobs.parse_filters(raw if isinstance(raw, dict) else {})
+    filters = replace(filters, status=status)
+    condition = admin_jobs.condition(filters)
+    if temporary_only and action == 'retry':
+        condition = db.and_(condition, ProcessingJob.retry_count >= admin_jobs.max_attempts())
+    used = [name for name in filters.used() if name != 'status']
+    try:
+        if action == 'retry':
+            return _bulk_answer(job_actions.retry_matching(current_user, condition, admin=True, filters=used,
+                                                           temporary_only=temporary_only))
+        count = job_actions.clear(current_user, status, condition, admin=True, filters=used)
+        return jsonify({'success': True, 'count': count})
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Admin clear of {status} jobs failed: {describe_error(e)}", exc_info=True)
+        return jsonify(api_error('unexpected_error')), 500
+
+
 # --- Token Usage Stats ---
+
+def _month_rows(kind):
+    """(user, usage of the kind this month) for every user, by id."""
+    users = User.query.order_by(User.id).all()
+    summaries = budget_owner.usage_summaries(users)
+    return [(u, summaries[u.id][kind]) for u in users]
+
+
+def _budget_counts(kind):
+    """How many users used some of the kind this month, are at the warning
+    level or past it, and have used their budget up."""
+    rows = [t for _u, t in _month_rows(kind)]
+    return {
+        'user_count_with_usage': sum(1 for t in rows if t['used'] > 0),
+        'users_over_80_percent': sum(1 for t in rows if t['level'] is not None),
+        'users_at_100_percent': sum(1 for t in rows if t['level'] == budget_owner.LEVEL_EXCEEDED),
+    }
+
 
 @admin_bp.route('/admin/token-stats', methods=['GET'])
 @login_required
@@ -1104,8 +1301,7 @@ def admin_get_token_stats():
 
     try:
         from src.models import TokenUsage
-        from sqlalchemy import func, extract
-        from datetime import date
+        from sqlalchemy import func
 
         # Get today's usage (already split into llm_/embedding_ buckets)
         today_usage = token_tracker.get_today_usage()
@@ -1118,12 +1314,9 @@ def admin_get_token_stats():
             'embedding_tokens': 0, 'embedding_cost': 0,
         }
 
-        # Get per-user stats for current month
-        user_stats = token_tracker.get_user_stats()
-
         # Per-operation breakdown for the current month so the UI can show
         # how the total splits across summarization, chat, embedding, etc.
-        today = date.today()
+        month_start, next_month = budget_owner.month_bounds()
         op_rows = db.session.query(
             TokenUsage.operation_type,
             func.sum(TokenUsage.total_tokens).label('tokens'),
@@ -1132,8 +1325,7 @@ def admin_get_token_stats():
             func.sum(TokenUsage.cached_tokens).label('cached_tokens'),
             func.sum(TokenUsage.cache_write_tokens).label('cache_write_tokens'),
         ).filter(
-            extract('year', TokenUsage.date) == today.year,
-            extract('month', TokenUsage.date) == today.month,
+            TokenUsage.date >= month_start, TokenUsage.date < next_month,
         ).group_by(TokenUsage.operation_type).all()
         by_operation = [
             {
@@ -1163,9 +1355,7 @@ def admin_get_token_stats():
                 'cache_write_tokens': current_month.get('cache_write_tokens', 0),
                 'by_operation': by_operation,
             },
-            'user_count_with_usage': len([u for u in user_stats if u['current_usage'] > 0]),
-            'users_over_80_percent': len([u for u in user_stats if u['percentage'] >= 80]),
-            'users_at_100_percent': len([u for u in user_stats if u['percentage'] >= 100])
+            **_budget_counts(budget_owner.TOKENS),
         })
 
     except Exception as e:
@@ -1232,11 +1422,10 @@ def admin_get_user_token_stats():
         return jsonify(api_error('unauthorized')), 403
 
     try:
-        user_stats = token_tracker.get_user_stats()
-
-        return jsonify({
-            'users': user_stats
-        })
+        return jsonify({'users': [
+            {'user_id': u.id, 'username': u.username, 'monthly_budget': t['limit'],
+             'current_usage': t['used'], 'cost': t['cost'], 'percentage': t['percentage']}
+            for u, t in _month_rows(budget_owner.TOKENS)]})
 
     except Exception as e:
         current_app.logger.error(f"Error getting user token stats: {e}")
@@ -1261,9 +1450,6 @@ def admin_get_transcription_stats():
         monthly_stats = transcription_tracker.get_monthly_stats(months=1)
         current_month = monthly_stats[-1] if monthly_stats else {'seconds': 0, 'minutes': 0, 'cost': 0}
 
-        # Get per-user stats for current month
-        user_stats = transcription_tracker.get_user_stats()
-
         # Calculate totals
         total_monthly_seconds = current_month.get('seconds', 0)
         total_monthly_cost = current_month.get('cost', 0)
@@ -1275,9 +1461,7 @@ def admin_get_transcription_stats():
                 'minutes': total_monthly_seconds // 60,
                 'cost': total_monthly_cost
             },
-            'user_count_with_usage': len([u for u in user_stats if u['current_usage_seconds'] > 0]),
-            'users_over_80_percent': len([u for u in user_stats if u['percentage'] >= 80]),
-            'users_at_100_percent': len([u for u in user_stats if u['percentage'] >= 100])
+            **_budget_counts(budget_owner.TRANSCRIPTION),
         })
 
     except Exception as e:
@@ -1344,11 +1528,12 @@ def admin_get_user_transcription_stats():
         return jsonify(api_error('unauthorized')), 403
 
     try:
-        user_stats = transcription_tracker.get_user_stats()
-
-        return jsonify({
-            'users': user_stats
-        })
+        return jsonify({'users': [
+            {'user_id': u.id, 'username': u.username,
+             'monthly_budget_seconds': t['limit'], 'monthly_budget_minutes': t['limit_minutes'],
+             'current_usage_seconds': t['used'], 'current_usage_minutes': t['used_minutes'],
+             'cost': t['cost'], 'percentage': t['percentage']}
+            for u, t in _month_rows(budget_owner.TRANSCRIPTION)]})
 
     except Exception as e:
         current_app.logger.error(f"Error getting user transcription stats: {e}")
@@ -1418,21 +1603,22 @@ def admin_get_settings():
         return jsonify(api_error('unauthorized')), 403
     
     from sqlalchemy import func
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_backed_display_value
+    from src.utils import system_settings
     settings = SystemSetting.query.order_by(func.lower(SystemSetting.key)).all()
     result = []
     for setting in settings:
-        if setting.key in (llm_config.SETTING_KEY, 'asr_config_json'):
-            # Managed by the LLM and ASR configuration APIs only.
+        if not system_settings.admin_listed(setting.key):
+            # Secret, or managed by its own API (LLM and ASR configuration).
             continue
         data = setting.to_dict()
-        if setting.key in ENV_BACKED_SETTINGS:
+        if system_settings.is_hot(setting.key):
             data['env_backed'] = True
-            if setting.value is None:
+            data['setting_type'] = system_settings.setting(setting.key).type
+            if system_settings.saved_value(setting.key) is None:
                 # No value saved: the value from .env applies.
-                data['value'] = env_backed_display_value(setting.key)
+                data['value'] = system_settings.display_value(setting.key)
                 data['source'] = 'env'
-                if setting.key == 'user_search_scope':
+                if setting.key == 'user_search_scope' and not data['value']:
                     # Unset in .env as well, it follows show_usernames_in_ui.
                     from src.services import user_lookup
                     data['value'] = user_lookup.default_search_scope()
@@ -1466,13 +1652,11 @@ def admin_update_setting():
         if field_value is not None and not isinstance(field_value, str):
             return jsonify(api_error('field_must_be_string', field=field)), 400
 
-    if key == llm_config.SETTING_KEY:
-        return jsonify(api_error('llm_config_managed_elsewhere')), 400
-    if key == 'asr_config_json':
-        return jsonify(api_error('asr_config_managed_elsewhere')), 400
-    # An empty value for a setting that falls back to .env clears the saved
-    # value, so the .env value applies again (#567).
-    from src.utils.system_settings import ENV_BACKED_SETTINGS
+    from src.utils import system_settings
+    managed = system_settings.managed_error(key)
+    if managed:
+        return jsonify(api_error(managed)), 400
+    hot = system_settings.is_hot(key)
     # The stored value before the change, for the audit row.
     existing_row = SystemSetting.query.filter_by(key=key).first()
     old_value = existing_row.value if existing_row is not None else None
@@ -1492,13 +1676,15 @@ def admin_update_setting():
         audit.setting_changed(key, old_default, new_default, users_updated=updated)
         return updated
 
-    if key in ENV_BACKED_SETTINGS and (value is None or (isinstance(value, str) and not value.strip())):
+    # An empty value for a hot setting clears the saved value, so the .env
+    # value applies again (#567).
+    if hot and (value is None or (isinstance(value, str) and not value.strip())):
         try:
             if user_default:
                 users_updated = _save_user_default(user_default.fallback())
             else:
                 audit.setting_changed(key, old_value, None)
-            setting = SystemSetting.set_setting(key, None, description, ENV_BACKED_SETTINGS[key][2])
+            setting = system_settings.save(key, None, description)
             if user_default:
                 return jsonify({**setting.to_dict(), 'users_updated': users_updated})
             return jsonify(setting.to_dict())
@@ -1513,6 +1699,15 @@ def admin_update_setting():
         except ValueError:
             return jsonify(api_error(user_default.error_code, **user_default.error_params())), 400
         setting_type = user_default.setting_type
+    elif hot:
+        # The declared type wins over the one in the request, and the value
+        # is stored as the readers parse it ('true' or 'false' for a switch).
+        try:
+            value = system_settings.clean(key, value)
+        except system_settings.SettingValueError as error:
+            return jsonify(api_error(error.code, **error.params)), 400
+    if hot:
+        setting_type = system_settings.setting(key).type
 
     # Validate setting type
     valid_types = ['string', 'integer', 'boolean', 'float']
@@ -1534,17 +1729,6 @@ def admin_update_setting():
         if value not in ['true', 'false', '1', '0', 'yes', 'no', True, False, 1, 0]:
             return jsonify(api_error('invalid_boolean_value')), 400
     
-    if key == 'deletion_mode':
-        if value not in ('audio_only', 'full_recording'):
-            return jsonify(api_error('invalid_deletion_mode_value')), 400
-
-    if key == 'user_search_scope':
-        from src.services import user_lookup
-        value = str(value).strip().lower()
-        if value not in user_lookup.SCOPES:
-            return jsonify(api_error('invalid_user_search_scope', scopes=', '.join(user_lookup.SCOPES))), 400
-        setting_type = 'string'
-
     from src.auth.permissions import MODES as PERMISSION_MODES, permission_for_setting
     if permission_for_setting(key):
         value = str(value or '').strip().lower()
@@ -2550,15 +2734,14 @@ def admin_voice_embedding_rebaseline():
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "GLOBAL_RETENTION_DAYS": ('global_retention_days', 'GLOBAL_RETENTION_DAYS', 0),
-    "DELETION_MODE": ('deletion_mode', 'DELETION_MODE', 'full_recording'),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(
+    __name__,
+    'ENABLE_INTERNAL_SHARING',
+    'ENABLE_AUTO_DELETION',
+    'GLOBAL_RETENTION_DAYS',
+    'DELETION_MODE',
+)
 
 
 # --- ASR (transcription) models ---------------------------------------------

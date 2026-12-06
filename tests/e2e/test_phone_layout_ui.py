@@ -60,12 +60,12 @@ playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("S
 
 from browser_checks import PageProblems, check_common, clear_finished_jobs, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import AUDIO_SECONDS, TITLES, meeting_segments  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -393,8 +393,10 @@ def test_one_top_bar_with_back_title_star_and_more(phone):
     phone.list_in_place()
     menu = phone.open_sheet("[data-phone-menu]", "menu")
     entries = menu.locator("[data-phone-menu-item]").evaluate_all("(els) => els.map((el) => el.dataset.phoneMenuItem)")
-    for entry in ("notifications", "shares", "settings", "scheme", "dark", "signout"):
+    for entry in ("shares", "settings", "scheme", "dark", "signout"):
         assert entry in entries, entries
+    # Notifications are listed only while there are some (none here)
+    assert "notifications" not in entries, entries
     assert menu.locator('a[href="/account"]').count() == 1
     phone.shot("phone-layout-test-menu")
     phone.close_sheet()
@@ -556,10 +558,11 @@ def test_actions_of_a_recording_shared_without_rights(phone):
     phone.page.locator("[data-phone-shared-in]").wait_for(state="visible", timeout=WAIT)
     names = phone.actions()
     kept = {"inbox", "star", "archive", "tags", "speakers", "edit-transcript", "bubbles", "download-transcript",
-            "translate", "translation-preferences", "stats", "info", "download-audio"}
+            "stats", "info", "download-audio"}
     assert kept <= names, sorted(kept - names)
+    # Translation needs edit rights (translate_transcription), as on the desktop
     gone = {"rename", "regenerate-title", "reprocess-transcription", "regenerate-summary", "reset", "share",
-            "delete-audio", "delete", "folder"}
+            "delete-audio", "delete", "folder", "translate", "translation-preferences"}
     assert not (names & gone), sorted(names & gone)
     assert names - kept <= OPTIONAL, sorted(names - kept)
     phone.check("actions of a shared recording")

@@ -215,15 +215,8 @@ def delete_export_with_recording():
     the file is deleted with its recording, which a deployment for regulated
     data needs: the file holds the transcript and the summary.
     """
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS['auto_export_delete_with_recording'][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting('auto_export_delete_with_recording', fallback)
-    except Exception:
-        return bool(fallback)
-    return bool(fallback if value is None else value)
+    from src.utils import system_settings
+    return bool(system_settings.get('auto_export_delete_with_recording'))
 
 
 def mark_export_as_deleted(recording_id):
@@ -426,9 +419,11 @@ def get_user_export_template(user, recording=None):
                 if template:
                     return template
 
-    # 2. Check folder's export template
-    if recording and recording.folder and recording.folder.export_template_id:
-        template = db.session.get(ExportTemplate, recording.folder.export_template_id)
+    # 2. Check folder's export template (while folders are on)
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
+    if folder and folder.export_template_id:
+        template = db.session.get(ExportTemplate, folder.export_template_id)
         if template:
             return template
 

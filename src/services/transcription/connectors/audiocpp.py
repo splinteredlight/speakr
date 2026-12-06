@@ -8,7 +8,9 @@ text only; ``POST /v1/audio/transcriptions/details`` takes the same multipart
 request (``file``, ``model``, optional ``language``) and adds what the model
 produced: ``segments``, ``speaker_turns`` (when the model diarizes), ``words``
 and ``language``. Offsets are sample counts; ``sample_rate`` converts them to
-seconds. The server documents no authentication, so the connector sends no key.
+seconds. The server documents no authentication; an optional API key is sent
+as ``Authorization: Bearer <key>`` for a server behind a proxy that checks one
+(LocalAI, llama-swap), on transcription and model discovery requests alike.
 
 The core routes accept WAV (MP3 and FLAC only with an optional frontend
 module), and some models require mono 16 kHz, so every upload is sent as mono
@@ -119,6 +121,7 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
     def __init__(self, config: Dict[str, Any]):
         self.base_url = _root_url(config.get('base_url', ''))
         self.model = (config.get('model') or '').strip()
+        self.api_key = (config.get('api_key') or '').strip()
         self.model_diarizes = bool(config.get('model_diarizes', False))
         # Speakr asks the connector for this attribute when it decides whether
         # to request diarization; audio.cpp takes no such request option.
@@ -145,6 +148,14 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
                 recommended_chunk_seconds=int(max_seconds * 0.8),
             )
 
+    @property
+    def timeout(self):
+        """The asr_timeout_seconds setting (saved, else ASR_TIMEOUT in .env),
+        else the timeout of the connector's configuration. Read per request."""
+        from src.utils import system_settings
+        value = system_settings.explicit('asr_timeout_seconds')
+        return self._config_timeout if value is None else value
+
     def _validate_config(self) -> None:
         # The model is checked when a recording is sent, not here: Test and
         # Discover models run before a model is chosen.
@@ -152,6 +163,12 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
             raise ConfigurationError(
                 "base_url is required for the audio.cpp connector. "
                 "Set TRANSCRIPTION_BASE_URL to the audiocpp_server address.")
+
+    def _headers(self) -> Dict[str, str]:
+        """The Bearer header when a key is configured, otherwise none."""
+        if self.api_key:
+            return {'Authorization': f'Bearer {self.api_key}'}
+        return {}
 
     # ------------------------------------------------------------ audio
 
@@ -223,12 +240,12 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
         }
         if request.language:
             files['language'] = (None, request.language)
-        timeout = httpx.Timeout(None, connect=30.0, read=float(self._config_timeout),
-                                write=float(self._config_timeout))
+        timeout = httpx.Timeout(None, connect=30.0, read=float(self.timeout),
+                                write=float(self.timeout))
         logger.info(f"audio.cpp transcription: model={model}, {len(wav)} bytes of WAV")
         try:
             with httpx.Client() as client:
-                response = client.post(url, files=files, timeout=timeout)
+                response = client.post(url, files=files, headers=self._headers(), timeout=timeout)
                 response.raise_for_status()
                 try:
                     data = response.json()
@@ -247,9 +264,9 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
                 f"audio.cpp request failed (status {status}): {excerpt}",
                 provider=self.PROVIDER_NAME, status_code=status) from error
         except httpx.TimeoutException as error:
-            logger.error(f"audio.cpp request timed out after {self._config_timeout}s")
+            logger.error(f"audio.cpp request timed out after {self.timeout}s")
             raise TranscriptionError(
-                f"audio.cpp request timed out after {self._config_timeout}s") from error
+                f"audio.cpp request timed out after {self.timeout}s") from error
         except httpx.HTTPError as error:
             log_failure(logger, logging.ERROR, "audio.cpp request failed", error)
             raise TranscriptionError(f"audio.cpp request failed: {error}") from error
@@ -354,13 +371,15 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
     def probe(self) -> ProbeResult:
         """GET /v1/models (model discovery); /health when that route is missing."""
         try:
-            response = httpx.get(f'{self.base_url}/v1/models', timeout=PROBE_TIMEOUT_SECONDS)
+            response = httpx.get(f'{self.base_url}/v1/models', headers=self._headers(),
+                                 timeout=PROBE_TIMEOUT_SECONDS)
         except httpx.HTTPError as error:
             return probe_failure(error)
         if response.status_code == 200:
             return probe_result_from_response(response)
         try:
-            health = httpx.get(f'{self.base_url}/health', timeout=PROBE_TIMEOUT_SECONDS)
+            health = httpx.get(f'{self.base_url}/health', headers=self._headers(),
+                               timeout=PROBE_TIMEOUT_SECONDS)
         except httpx.HTTPError as error:
             return probe_failure(error)
         if health.status_code < 400:
@@ -369,7 +388,8 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
 
     def health_check(self) -> bool:
         try:
-            return httpx.get(f'{self.base_url}/health', timeout=PROBE_TIMEOUT_SECONDS).status_code < 400
+            return httpx.get(f'{self.base_url}/health', headers=self._headers(),
+                             timeout=PROBE_TIMEOUT_SECONDS).status_code < 400
         except httpx.HTTPError:
             return False
 
@@ -382,6 +402,13 @@ class AudioCppTranscriptionConnector(BaseTranscriptionConnector):
                 "base_url": {
                     "type": "string",
                     "description": "audiocpp_server address (e.g. http://audiocpp:8080)",
+                },
+                "api_key": {
+                    "type": "string",
+                    "writeOnly": True,
+                    "default": "",
+                    "description": ("Optional; sent as a Bearer token for a server behind a proxy "
+                                    "that checks a key (LocalAI, llama-swap)"),
                 },
                 "model": {
                     "type": "string",

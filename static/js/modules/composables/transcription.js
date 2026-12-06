@@ -6,6 +6,8 @@
  */
 
 // Guarded: the module can run before i18n.js has loaded.
+import { isTranscriptNotReadyStatus } from '../utils/recording-status.js';
+
 const t = (key, params) => (window.i18n ? window.i18n.t(key, params) : key);
 
 export function useTranscription(state, utils) {
@@ -28,6 +30,11 @@ export function useTranscription(state, utils) {
 
     const openTranscriptionEditor = () => {
         if (!selectedRecording.value) return;
+        // This run's transcription will replace the transcript: no edit now.
+        if (isTranscriptNotReadyStatus(selectedRecording.value?.status)) {
+            showToast(t('messages.transcriptNotReadyForEdit'), 'fa-info-circle', 5000, 'info');
+            return;
+        }
         const source = displayedTranscription();
         if (!source) return;
 
@@ -112,102 +119,6 @@ export function useTranscription(state, utils) {
         }
     };
 
-    // =========================================
-    // Save Summary
-    // =========================================
-
-    const saveSummary = async (summary) => {
-        if (!selectedRecording.value) return;
-
-        try {
-            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
-            const payload = {
-                id: selectedRecording.value.id,
-                title: selectedRecording.value.title,
-                participants: selectedRecording.value.participants,
-                notes: selectedRecording.value.notes,
-                summary: summary,
-                meeting_date: selectedRecording.value.meeting_date
-            };
-            const response = await fetch('/save', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRFToken': csrfToken
-                },
-                body: JSON.stringify(payload)
-            });
-
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || t('errors.updateSummaryFailed'));
-
-            // Update recording
-            selectedRecording.value.summary = summary;
-
-            const index = recordings.value.findIndex(r => r.id === selectedRecording.value.id);
-            if (index !== -1) {
-                recordings.value[index].summary = summary;
-            }
-
-            showToast(t('messages.summarySaved'), 'fa-check-circle');
-        } catch (error) {
-            setGlobalError(t('errors.saveSummaryFailedDetail', { error: error.message }));
-        }
-    };
-
-    // =========================================
-    // Save Notes
-    // =========================================
-
-    const saveNotes = async (notes) => {
-        if (!selectedRecording.value) return;
-
-        // Handle incognito recordings - save to sessionStorage only
-        if (selectedRecording.value.incognito) {
-            selectedRecording.value.notes = notes;
-            // Update sessionStorage
-            try {
-                const stored = sessionStorage.getItem('speakr_incognito_recording');
-                if (stored) {
-                    const data = JSON.parse(stored);
-                    data.notes = notes;
-                    sessionStorage.setItem('speakr_incognito_recording', JSON.stringify(data));
-                }
-            } catch (e) {
-                console.error('[Incognito] Failed to save notes to sessionStorage:', e);
-            }
-            showToast(t('messages.notesSavedBrowserOnly'), 'fa-check-circle');
-            return;
-        }
-
-        try {
-            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content');
-            const response = await fetch(`/api/recordings/${selectedRecording.value.id}`, {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRFToken': csrfToken
-                },
-                body: JSON.stringify({ notes })
-            });
-
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || t('errors.updateNotesFailed'));
-
-            // Update recording
-            selectedRecording.value.notes = notes;
-
-            const index = recordings.value.findIndex(r => r.id === selectedRecording.value.id);
-            if (index !== -1) {
-                recordings.value[index].notes = notes;
-            }
-
-            showToast(t('messages.notesUpdated'), 'fa-check-circle');
-        } catch (error) {
-            setGlobalError(t('errors.saveNotesFailedDetail', { error: error.message }));
-        }
-    };
-
     return {
         // Text editor
         openTranscriptionEditor,
@@ -216,8 +127,6 @@ export function useTranscription(state, utils) {
         saveTranscription,
 
         // Save
-        saveTranscriptionContent,
-        saveSummary,
-        saveNotes
+        saveTranscriptionContent
     };
 }

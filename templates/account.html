@@ -217,7 +217,8 @@
                     'zh': '中文 (Chinese)',
                     'de': 'Deutsch (German)',
                     'ru': 'Русский (Russian)',
-                    'pt-BR': 'Português (Brasil)'
+                    'pt-BR': 'Português (Brasil)',
+                    'lv': 'Latviešu (Latvian)'
                 };
 
                 Array.from(langSelect.options).forEach(option => {
@@ -305,39 +306,6 @@
                 }
             }
         }
-        
-        // Function to apply the theme based on localStorage
-        function applyTheme() {
-            // Guard against early execution
-            if (!document.documentElement) return;
-
-            // Apply dark mode
-            const savedMode = localStorage.getItem('darkMode');
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            if (savedMode === 'true' || (savedMode === null && prefersDark)) {
-                document.documentElement.classList.add('dark');
-            } else {
-                document.documentElement.classList.remove('dark');
-            }
-
-            // Apply color scheme
-            const savedScheme = localStorage.getItem('colorScheme') || (window.speakrThemeDefaults || {}).colorScheme || 'blue';
-            const isDark = document.documentElement.classList.contains('dark');
-            const themePrefix = isDark ? 'theme-dark-' : 'theme-light-';
-            
-            // Remove all other theme classes
-            const themeClasses = ['blue', 'emerald', 'purple', 'rose', 'amber', 'teal'];
-            themeClasses.forEach(theme => {
-                document.documentElement.classList.remove(`theme-light-${theme}`);
-                document.documentElement.classList.remove(`theme-dark-${theme}`);
-            });
-
-            // Add the correct theme class
-            if (savedScheme !== 'blue') {
-                 document.documentElement.classList.add(themePrefix + savedScheme);
-            }
-        }
-        applyTheme();
     </script>
     <style>
         /* Make the page take full height */
@@ -625,7 +593,7 @@
                                     
                                     <div class="text-center p-4 bg-[var(--bg-secondary)] rounded-lg border border-[var(--border-primary)] shadow-sm">
                                         <span class="block text-3xl font-bold text-[var(--text-warn-strong)]">
-                                            {% set processing_count = current_user.recordings|selectattr('status', 'in', ['PENDING', 'PROCESSING', 'SUMMARIZING'])|list|length %}
+                                            {% set processing_count = current_user.recordings|selectattr('status', 'in', recording_status.IN_PROGRESS_STATUSES)|list|length %}
                                             {{ processing_count }}
                                         </span>
                                         <span class="block text-sm text-[var(--text-muted)]" data-i18n="account.processingRecordings">Processing</span>
@@ -696,6 +664,7 @@
                             <div class="bg-[var(--bg-tertiary)] p-4 rounded-lg border border-[var(--border-primary)] space-y-4" id="account-storage">
                                 {% for row in usage_limits %}
                                 {% set pct = row.percentage %}
+                                {% set level = row.level %}
                                 <div>
                                     <div class="flex items-baseline justify-between gap-3 text-sm">
                                         <span class="font-medium text-[var(--text-secondary)]"><i class="fas {{ row.icon }} mr-1.5 text-[var(--text-muted)]"></i>{% if row.key == 'tokens' %}<span data-i18n="account.aiTokensMonth">AI tokens this month</span>{% elif row.key == 'transcription' %}<span data-i18n="account.transcriptionMonth">Transcription this month</span>{% else %}<span data-i18n="account.storage">Storage</span>{% endif %}</span>
@@ -707,9 +676,9 @@
                                     </div>
                                     {% if row.limit %}
                                     <div class="w-full bg-[var(--bg-secondary)] rounded-full h-2 mt-2">
-                                        <div class="h-2 rounded-full {% if pct >= 100 %}bg-[var(--text-danger-strong)]{% elif pct >= 80 %}bg-[var(--text-warn-strong)]{% else %}bg-[var(--text-success-strong)]{% endif %}" style="width: {{ [pct, 100]|min }}%"></div>
+                                        <div class="h-2 rounded-full {% if level == 'exceeded' %}bg-[var(--text-danger-strong)]{% elif level == 'warning' %}bg-[var(--text-warn-strong)]{% else %}bg-[var(--text-success-strong)]{% endif %}" style="width: {{ [pct, 100]|min }}%"></div>
                                     </div>
-                                    {% if row.key == 'storage' and pct >= 100 %}
+                                    {% if row.key == 'storage' and level == 'exceeded' %}
                                     <p class="text-xs text-[var(--text-danger-strong)] mt-2" data-i18n="account.storageFull">Storage is full. To upload or record again, delete recordings or their audio.</p>
                                     {% endif %}
                                     {% endif %}
@@ -4983,7 +4952,7 @@ curl -H "API-Token: YOUR_TOKEN_HERE" ...</code></pre>
             tagTabSharing: ['tagGroupId'],
         };
         const FOLDER_TAB_FIELDS = {
-            folderTabTranscription: ['folderLanguage','folderMinSpeakers','folderMaxSpeakers','folderHotwords','folderInitialPrompt','folderTranscriptionModel','folderRetentionDays','folderProtectFromDeletion'],
+            folderTabTranscription: ['folderLanguage','folderMinSpeakers','folderMaxSpeakers','folderHotwords','folderInitialPrompt','folderTranscriptionModel','folderProtectFromDeletion'],
             folderTabSummary: ['folderCustomPrompt','folderTitlePrompt','folderNamingTemplate','folderExportTemplate'],
             folderTabSharing: ['folderGroupId'],
         };
@@ -6020,18 +5989,11 @@ curl -H "API-Token: YOUR_TOKEN_HERE" ...</code></pre>
                 if (shareWithLead) shareWithLead.checked = folder.share_with_group_lead !== false;
 
                 // Retention settings
-                const folderRetentionDays = document.getElementById('folderRetentionDays');
+                // Protection only: a folder's retention period is stored but
+                // not applied yet, and the dialog does not offer it
                 const folderProtectFromDeletion = document.getElementById('folderProtectFromDeletion');
-                if (folderProtectFromDeletion && folderRetentionDays) {
-                    if (folder.retention_days === -1 || folder.protect_from_deletion) {
-                        folderProtectFromDeletion.checked = true;
-                        folderRetentionDays.value = '';
-                        folderRetentionDays.disabled = true;
-                    } else {
-                        folderProtectFromDeletion.checked = false;
-                        folderRetentionDays.value = folder.retention_days || '';
-                        folderRetentionDays.disabled = false;
-                    }
+                if (folderProtectFromDeletion) {
+                    folderProtectFromDeletion.checked = folder.retention_days === -1 || !!folder.protect_from_deletion;
                 }
             } else {
                 // Create mode
@@ -6092,22 +6054,6 @@ curl -H "API-Token: YOUR_TOKEN_HERE" ...</code></pre>
         const folderGroupIdSelect = document.getElementById('folderGroupId');
         if (folderGroupIdSelect) {
             folderGroupIdSelect.addEventListener('change', updateFolderGroupSettingsVisibility);
-        }
-
-        // Folder protect from deletion checkbox
-        const folderProtectCheckbox = document.getElementById('folderProtectFromDeletion');
-        const folderRetentionInput = document.getElementById('folderRetentionDays');
-        if (folderProtectCheckbox && folderRetentionInput) {
-            folderProtectCheckbox.addEventListener('change', function() {
-                if (folderProtectCheckbox.checked) {
-                    folderRetentionInput.value = '';
-                    folderRetentionInput.disabled = true;
-                    folderRetentionInput.classList.add('opacity-50', 'cursor-not-allowed');
-                } else {
-                    folderRetentionInput.disabled = false;
-                    folderRetentionInput.classList.remove('opacity-50', 'cursor-not-allowed');
-                }
-            });
         }
 
         // Delete folder

@@ -8,15 +8,16 @@ import os
 from flask import Blueprint, jsonify, current_app
 from flask_login import login_required, current_user
 
+from src.services.recording_deletion import users_can_delete
+from src.services.folder_assign import folders_enabled as _folders_enabled
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import SystemSetting
 from src.utils.route_errors import internal_error
 from src.config.version import get_version
 from src.utils.localization import format_file_size, api_error, translate
 from src.services import llm_config
 from src.config.app_config import ASR_BASE_URL, USE_NEW_TRANSCRIPTION_ARCHITECTURE
-from src.services.token_tracking import token_tracker
+from src.services.budget import usage_summary
 from src.services.transcription import TranscriptionCapability
 from src.utils.request_body import json_object_body
 
@@ -32,15 +33,13 @@ ENABLE_AUTO_EXPORT = os.environ.get('ENABLE_AUTO_EXPORT', 'false').lower() == 't
 chunking_service = None
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_system_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter, chunking_service
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter, chunking_service
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -148,7 +147,7 @@ def _storage_meter(user):
     if not u['quota_bytes']:
         return {'has_quota': False, 'used_bytes': u['used_bytes']}
     return {'has_quota': True, 'used_bytes': u['used_bytes'], 'quota_bytes': u['quota_bytes'],
-            'percentage': u['percentage'], 'used_label': format_file_size(u['used_bytes']),
+            'percentage': u['percentage'], 'level': u['level'], 'used_label': format_file_size(u['used_bytes']),
             'quota_label': format_file_size(u['quota_bytes'])}
 
 
@@ -161,25 +160,24 @@ def get_user_token_budget():
         user = current_user
         storage = _storage_meter(user)
 
-        # If user has no budget, return null to indicate unlimited
-        if not user.monthly_token_budget:
+        tokens = usage_summary(user)['tokens']
+        # No budget: has_budget false, and usage and percentage 0
+        if not tokens['limit']:
             return jsonify({
                 'has_budget': False,
                 'budget': None,
                 'usage': 0,
                 'percentage': 0,
+                'level': None,
                 'storage': storage,
             })
 
-        # Get current usage
-        current_usage = token_tracker.get_monthly_usage(user.id)
-        percentage = (current_usage / user.monthly_token_budget) * 100
-
         return jsonify({
             'has_budget': True,
-            'budget': user.monthly_token_budget,
-            'usage': current_usage,
-            'percentage': round(percentage, 1),
+            'budget': tokens['limit'],
+            'usage': tokens['used'],
+            'percentage': tokens['percentage'],
+            'level': tokens['level'],
             'storage': storage,
         })
     except Exception as e:
@@ -337,7 +335,8 @@ def get_config():
         try:
             from flask_login import current_user
             if current_user and current_user.is_authenticated:
-                can_delete = _self.USERS_CAN_DELETE or current_user.is_admin
+                from src.services.recording_deletion import may_delete_recordings
+                can_delete = may_delete_recordings(current_user)
         except:
             pass  # If not authenticated, use default
 
@@ -400,19 +399,16 @@ def get_config():
             'connector_supports_exact_speaker_count': connector_supports_exact_speaker_count,  # Exact-N only (#362)
             'connector_supports_hotwords': connector_supports_hotwords,
             'connector_supports_initial_prompt': connector_supports_initial_prompt,
-            'enable_internal_sharing': _self.ENABLE_INTERNAL_SHARING,
             'enable_audio_removed_filter': enable_audio_removed_filter,
-            'show_usernames_in_ui': _self.SHOW_USERNAMES_IN_UI,
+            # The hot settings the browser reads (src/utils/system_settings.py),
+            # with the search scope in effect in place of the saved one.
+            **system_settings.exposed_values(),
             'user_search_scope': _user_search_scope(),
             'can_delete_recordings': can_delete,
-            'users_can_delete_enabled': _self.USERS_CAN_DELETE,
-            'enable_incognito_mode': _self.ENABLE_INCOGNITO_MODE,
-            'incognito_mode_default': _self.INCOGNITO_MODE_DEFAULT,
-            'enable_folders': SystemSetting.get_setting('enable_folders', False) == True,
+            'users_can_delete_enabled': users_can_delete(),
+            'enable_folders': _folders_enabled(),
             'enable_auto_export': ENABLE_AUTO_EXPORT,
-            'video_retention': _self.VIDEO_RETENTION,
             'max_audio_only_video_size_mb': max_audio_only_video_size_mb,
-            'max_concurrent_uploads': _self.MAX_CONCURRENT_UPLOADS,
             'user_transcription_language': user_transcription_language,
             'user_summary_prompt': user_summary_prompt,
             'admin_default_summary_prompt': admin_default_summary_prompt,
@@ -461,11 +457,11 @@ def get_csrf_token():
 def check_deletion_permission():
     """Check if the current user can delete recordings."""
     try:
-        can_delete = _self.USERS_CAN_DELETE or current_user.is_admin
+        from src.services.recording_deletion import may_delete_recordings
         return jsonify({
-            'can_delete': can_delete,
+            'can_delete': may_delete_recordings(current_user),
             'is_admin': current_user.is_admin,
-            'users_can_delete_enabled': _self.USERS_CAN_DELETE
+            'users_can_delete_enabled': users_can_delete()
         })
     except Exception as e:
         current_app.logger.error(f"Error checking deletion permissions: {e}")
@@ -473,16 +469,6 @@ def check_deletion_permission():
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "USERS_CAN_DELETE": ('users_can_delete', 'USERS_CAN_DELETE', True),
-    "ENABLE_INTERNAL_SHARING": ('enable_internal_sharing', 'ENABLE_INTERNAL_SHARING', False),
-    "SHOW_USERNAMES_IN_UI": ('show_usernames_in_ui', 'SHOW_USERNAMES_IN_UI', False),
-    "ENABLE_INCOGNITO_MODE": ('enable_incognito_mode', 'ENABLE_INCOGNITO_MODE', False),
-    "INCOGNITO_MODE_DEFAULT": ('incognito_mode_default', 'INCOGNITO_MODE_DEFAULT', False),
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "DELETION_MODE": ('deletion_mode', 'DELETION_MODE', 'full_recording'),
-    "VIDEO_RETENTION": ('video_retention', 'VIDEO_RETENTION', False),
-    "MAX_CONCURRENT_UPLOADS": ('max_concurrent_uploads', 'MAX_CONCURRENT_UPLOADS', 3),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils import system_settings
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_AUTO_DELETION', 'DELETION_MODE')

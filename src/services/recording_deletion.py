@@ -12,6 +12,26 @@ from flask import current_app
 from src.database import db
 from src.utils.log_filters import loggable_error, loggable_locator
 
+# Who may delete a recording is decided by src/services/recording_access.py
+# (delete_refusal, deletable_recording); the names stay importable from here.
+from src.services.recording_access import (  # noqa: E402,F401
+    NOT_ALLOWED, NOT_OWNER, deletable_recording, delete_refusal, may_delete_recordings)
+
+
+
+def users_can_delete():
+    """The users_can_delete setting: System Settings, else USERS_CAN_DELETE.
+
+    The one place it is read. Outside an app context (the startup log) the
+    environment decides.
+    """
+    from src.utils import system_settings
+    return bool(system_settings.get('users_can_delete'))
+
+
+# Most recordings one bulk or batch delete may name
+MAX_BATCH_DELETE = 100
+
 
 def delete_recording_completely(recording, storage=None, strict_media=False, reason='deleted',
                                 audit_reason=None):

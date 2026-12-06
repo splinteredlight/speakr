@@ -29,6 +29,8 @@ from src.models import (
     Group, GroupMembership, TranscriptChunk,
 )
 
+from tests.support import login as _login
+
 app.config['WTF_CSRF_ENABLED'] = False
 app.config['TESTING'] = True
 
@@ -47,18 +49,6 @@ def _mk_user(is_admin=False):
     db.session.add(u)
     db.session.commit()
     return u
-
-
-def _login(client, user):
-    with client.session_transaction() as s:
-        s['_user_id'] = str(user.id)
-        s['_fresh'] = True
-
-
-@pytest.fixture
-def ctx():
-    with app.app_context():
-        yield
 
 
 @pytest.fixture
@@ -238,7 +228,11 @@ def test_settings_post_file_size_recomputes_ceiling(admin_client):
 # ---------------------------------------------------------------------------
 
 def test_list_users_includes_admin(admin_client, admin_user):
-    resp = admin_client.get('/admin/users?per_page=100')
+    # Search for the user instead of reading the first page: the list is
+    # ordered by id by default, so on a database that already holds more
+    # users than one page the newly created admin is further down.
+    resp = admin_client.get(
+        '/admin/users', query_string={'search': admin_user.username})
     assert resp.status_code == 200
     data = resp.get_json()['users']
     assert any(u['id'] == admin_user.id for u in data)
@@ -713,10 +707,14 @@ def test_list_users_storage_used_excludes_deleted_audio_and_none_is_zero(admin_c
     empty = _mk_user(is_admin=False)  # no recordings at all
     sid = with_storage.id
     eid = empty.id
+    names = (with_storage.username, empty.username)
     try:
-        resp = admin_client.get('/admin/users?per_page=100')
-        assert resp.status_code == 200
-        rows = {u['id']: u for u in resp.get_json()['users']}
+        # Each user by name: the database may hold more users than one page.
+        rows = {}
+        for name in names:
+            resp = admin_client.get(f'/admin/users?per_page=100&search={name}')
+            assert resp.status_code == 200
+            rows.update({u['id']: u for u in resp.get_json()['users']})
         # Only the live recording's bytes count.
         assert rows[sid]['storage_used'] == 1234
         # No recordings -> 0, not null (the `or 0` fallback).

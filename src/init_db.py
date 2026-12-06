@@ -223,6 +223,14 @@ def _add_folder_group_name_index(engine, app):
             'ON folder (name, group_id) WHERE group_id IS NOT NULL'))
 
 
+def _add_processing_job_admin_indexes(engine, app):
+    """The indexes of the admin Jobs tab (ProcessingJob.__table_args__)."""
+    for name, columns in (('ix_processing_job_status_type', 'status, job_type'),
+                          ('ix_processing_job_completed_at', 'completed_at')):
+        if create_index_if_not_exists(engine, name, 'processing_job', columns):
+            app.logger.info(f"Created index {name} on processing_job")
+
+
 def initialize_database(app):
     """
     Initialize database schema and run migrations.
@@ -373,6 +381,7 @@ def _run_migrations(app, engine):
         add_column('user', 'ui_language', "VARCHAR(10) DEFAULT 'en'")
         add_column('user', 'sso_provider', 'VARCHAR(100)')
         add_column('user', 'sso_subject', 'VARCHAR(255)')
+        add_column('user', 'sso_object_id', 'VARCHAR(255)')
         # Time of the last use of the account, for the admin "Last active"
         # column (src/services/last_active.py). NULL for an account that was
         # not used since the upgrade; there is nothing to backfill it from.
@@ -409,6 +418,8 @@ def _run_migrations(app, engine):
         add_column('recording', 'updated_at', 'DATETIME')
         create_index_if_not_exists(engine, 'ix_recording_updated_at', 'recording', 'updated_at')
         create_index_if_not_exists(engine, 'ix_recording_user_updated', 'recording', 'user_id, updated_at')
+        # The web list reads and counts one user's recordings newest first.
+        create_index_if_not_exists(engine, 'ix_recording_user_created', 'recording', 'user_id, created_at')
         # Admin status counts filter on status alone (#507). Without an index
         # each count scanned the table, transcripts included.
         create_index_if_not_exists(engine, 'ix_recording_status', 'recording', 'status')
@@ -488,6 +499,10 @@ def _run_migrations(app, engine):
                                     ('summary_prompt_user_id', 'INTEGER')):
             add_column('recording', column, column_type)
 
+        # The summary an edit asked for while the recording was processing,
+        # queued when the processing ends. No backfill: none is pending.
+        add_column('recording', 'follow_up_summary_user_id', 'INTEGER')
+
         # Transcription templates now bundle hotwords alongside the prompt (#309)
         add_column('initial_prompt_template', 'hotwords', 'TEXT')
 
@@ -505,6 +520,7 @@ def _run_migrations(app, engine):
         # Add is_new_upload column to processing_job table for tracking upload vs reprocessing jobs
         add_column('processing_job', 'is_new_upload', 'BOOLEAN DEFAULT 0')
         add_column('processing_job', 'provider_task', 'TEXT')
+        add_column('processing_job', 'retry_after_at', 'DATETIME')
         add_column('processing_job', 'progress_done', 'INTEGER')
         add_column('processing_job', 'progress_total', 'INTEGER')
         # Progress unit, pipeline step, cancel mark and the state a cancel
@@ -951,6 +967,11 @@ def _run_migrations(app, engine):
                 app.logger.info("Created unique index ix_user_sso_subject on user.sso_subject")
         except Exception as e:
             app.logger.warning(f"Could not create unique index on user.sso_subject: {e}")
+        try:
+            if create_index_if_not_exists(engine, 'ix_user_sso_object_id', 'user', 'sso_object_id', unique=True):
+                app.logger.info("Created unique index ix_user_sso_object_id on user.sso_object_id")
+        except Exception as e:
+            app.logger.warning(f"Could not create unique index on user.sso_object_id: {e}")
 
         # Where a recording's title came from (#412): user-typed titles are
         # kept on reprocess, generated ones are regenerated.
@@ -1120,15 +1141,6 @@ def _run_migrations(app, engine):
             )
             app.logger.info("Initialized default max_audio_only_video_size_mb setting")
         
-        if not SystemSetting.query.filter_by(key='asr_timeout_seconds').first():
-            SystemSetting.set_setting(
-                key='asr_timeout_seconds',
-                value='1800',
-                description='Maximum time in seconds to wait for ASR transcription to complete. Default is 1800 seconds (30 minutes).',
-                setting_type='integer'
-            )
-            app.logger.info("Initialized default asr_timeout_seconds setting")
-        
         if not SystemSetting.query.filter_by(key='admin_default_summary_prompt').first():
             from src.config.prompts import DEFAULT_SUMMARY_PROMPT
             SystemSetting.set_setting(
@@ -1275,11 +1287,9 @@ def _run_migrations(app, engine):
         # Settings that can be changed in System Settings and fall back to
         # .env. The rows have no value, so the .env value applies until an
         # admin saves one (#567).
-        from src.utils.system_settings import ENV_BACKED_SETTINGS
-        for _key, (_env, _default, _type, _desc) in ENV_BACKED_SETTINGS.items():
-            if not SystemSetting.query.filter_by(key=_key).first():
-                SystemSetting.set_setting(key=_key, value=None, description=_desc, setting_type=_type)
-                app.logger.info(f"Initialized {_key} setting")
+        from src.utils import system_settings
+        system_settings.clear_seeded_values(app.logger)
+        system_settings.seed_rows(app.logger)
 
     with _migration_section(app, failures, "embedding identifier tracking"):
         # Track the embedding identifier (provider + model) in system_setting
@@ -1498,6 +1508,15 @@ def _run_migrations(app, engine):
         except Exception as e:
             db.session.rollback()
             app.logger.warning(f"Plaintext account token cleanup skipped, retried next start: {e}")
+
+        # The Jobs tab of the admin page counts and filters processing jobs
+        # by state, queue and end time.
+        try:
+            run_once(engine, '0012_processing_job_admin_indexes',
+                     lambda eng: _add_processing_job_admin_indexes(eng, app), logger=app.logger)
+        except Exception as e:
+            db.session.rollback()
+            app.logger.warning(f"Processing job indexes skipped, retried next start: {e}")
 
     with _migration_section(app, failures, "inquire mode chunk backfill"):
         # Process existing recordings for inquire mode (chunk and embed them)

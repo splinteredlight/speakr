@@ -33,6 +33,7 @@
 
 import { getUploadCsrfToken, isCsrfRejection } from '../csrf.js';
 import { computeUploadTimeout } from '../utils/upload-timeout.js';
+import { quotaRefusal } from '../utils/upload-errors.js';
 
 const SESSION_BASE = '/upload/session';
 
@@ -45,7 +46,10 @@ const MAX_RETRY_MS = 30000;
 
 const RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527]);
 
-const INCONCLUSIVE_STATUSES = new Set([408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527]);
+// 500 is in this set because the finalize endpoint answers it after creating
+// the placeholder when the ingest job could not be queued. The session still
+// names that recording, so the replay picks it up instead of starting over.
+const INCONCLUSIVE_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527]);
 
 const INGEST_POLL_MS = 3000;
 const INGEST_WAIT_MS = 10 * 60 * 1000;
@@ -219,7 +223,7 @@ function xhrPost(url, body, { token, timeoutMs, onProgress, contentType, onXhr }
     });
 }
 
-async function createFileSession(file, token, fromRecorder = false, trim = {}) {
+async function createFileSession(file, token, fromRecorder = false, trim = {}, recordingSessionId = null) {
     const response = await fetch(SESSION_BASE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': token },
@@ -229,8 +233,10 @@ async function createFileSession(file, token, fromRecorder = false, trim = {}) {
             mime_type: file.type || '',
             total_bytes: file.size,
             // A recording made in this browser is accepted over the storage
-            // quota, as on POST /upload, so it is never lost (#413, #650)
+            // quota, as on POST /upload, so it is never lost (#413, #650),
+            // with the server session opened when it started (#744)
             ...(fromRecorder ? { from_recorder: true } : {}),
+            ...(fromRecorder && recordingSessionId ? { recording_session_id: recordingSessionId } : {}),
             // The range the finalize sends, so the server can refuse a range
             // no file accepts before any slice is sent (#699)
             ...trim,
@@ -238,7 +244,11 @@ async function createFileSession(file, token, fromRecorder = false, trim = {}) {
     });
     const body = parseJson(await response.text());
     if (response.status !== 201 || !body?.session_id) {
-        throw new Error(body?.error || `Could not open upload session (HTTP ${response.status})`);
+        const error = new Error(body?.error || `Could not open upload session (HTTP ${response.status})`);
+        error.status = response.status;
+        error.code = body?.code;
+        error.quota = quotaRefusal(body);
+        throw error;
     }
     if (!body.upload_filename) {
         throw new Error('Server does not support sliced uploads');
@@ -364,7 +374,10 @@ function sliceRejectionMessage(index, sliceSize, result, body) {
  * says another request holds the finalize claim. Cloudflare answers 524
  * at 125 seconds while the origin carries on ingesting, which is the
  * case that matters: the retry is then the replay that hands back the
- * recording rather than a second upload of the same file.
+ * recording rather than a second upload of the same file. A 500 is the
+ * same bet on the deferred path: the endpoint answers it when the
+ * placeholder exists but its ingest job could not be queued, and the
+ * replay re-enqueues that job for the same recording.
  *
  * Guessing wrong in this direction is cheap. The resume check reads the
  * session's real state first and only continues one the server still
@@ -406,6 +419,7 @@ async function finalize(sessionId, formData, tokenRef, options) {
             || `Upload could not be finalized (HTTP ${result.status})`);
         error.status = result.status;
         error.code = body?.code;
+        error.quota = quotaRefusal(body);
         error.resumable = finalizeCouldStillLand(result.status);
         throw error;
     }
@@ -414,14 +428,15 @@ async function finalize(sessionId, formData, tokenRef, options) {
 /**
  * Settle a finalize whose answer never arrived.
  *
- * The ingest runs in-request, so Cloudflare's 125-second Proxy Read
- * Timeout can cut the answer off while the origin carries on and
- * produces the recording anyway. Rather than report a failure the user
- * has to interpret, wait the session out: once it leaves `finalizing`,
- * asking again either replays the recording that landed (`finalized`) or
- * finalizes for real (`recording`, meaning the request never reached
- * Speakr at all). Only when the wait runs out does `firstError` surface,
- * with the session left in place for another attempt.
+ * A join part's ingest runs in-request, so Cloudflare's 125-second Proxy
+ * Read Timeout can cut the answer off while the origin carries on and
+ * produces the recording anyway. A non-join upload answers at once and the
+ * queued ingest can outlive a lost answer. Either way, wait the session
+ * out: once it leaves `finalizing`, asking again either replays the
+ * recording that landed (`finalized`) or finalizes for real (`recording`,
+ * meaning the request never reached Speakr at all). Only when the wait runs
+ * out does `firstError` surface, with the session left in place for another
+ * attempt.
  *
  * A status endpoint that answers with anything but "no such session" is
  * treated as part of the same outage: this code runs precisely where a
@@ -495,7 +510,8 @@ export async function uploadFileInSlices(file, formData, options = {}) {
         for (const name of ['trim_start', 'trim_end']) {
             if (field(name) != null) trim[name] = field(name);
         }
-        const created = await createFileSession(file, tokenRef.token, field('from_recorder') === 'true', trim);
+        const created = await createFileSession(file, tokenRef.token, field('from_recorder') === 'true', trim,
+            field('recording_session_id'));
         sessionId = created.session_id;
         sliceBytes = Math.min(SLICE_BYTES, created.max_chunk_bytes || SLICE_BYTES);
         rememberSession(file, sessionId, sliceBytes);

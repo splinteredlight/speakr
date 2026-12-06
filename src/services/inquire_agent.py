@@ -32,14 +32,14 @@ import re
 import time as time_mod
 
 from src.database import db
-from src.models import Folder, Recording, RecordingTag, Tag, User
+from src.models import Recording, RecordingTag, User
 from src.utils.search import LIKE_ESCAPE, contains_pattern
 from src.services.embeddings import get_accessible_recording_ids
 from src.services.llm import call_chat_completion, TokenBudgetExceeded, get_chat_config
 # The filter lives in a small neutral module so the LLM service and the Inquire
 # route can share it without a circular import. The private alias keeps the
 # name tests and callers already use.
-from src.services.thinking_filter import ThinkingFilter as _ThinkingFilter
+from src.services.thinking_filter import ThinkingFilter as _ThinkingFilter, split_thinking as _split_thinking
 from src.utils.localization import translate
 from src.utils.error_text import log_failure, user_error_text
 from src.services.assistant_present import (step_label, step_result, summary_label, summary_line,
@@ -102,6 +102,14 @@ def _context_budget_tokens():
 def _tool_mode():
     mode = os.environ.get('INQUIRE_AGENT_TOOL_MODE', 'auto').strip().lower()
     return mode if mode in ('auto', 'native', 'prompt') else 'auto'
+
+
+# Said when the wall-clock budget runs out before the answer is complete. It
+# is appended to whatever the answer already holds, like the exhausted-steps
+# close-out below, so the browser shows one plain sentence rather than a new
+# event shape.
+_TIME_BUDGET_NOTICE = ("I ran out of time before finishing. This answer uses only the evidence gathered "
+                       "so far; please ask a more specific question or narrow the filters.")
 
 
 # Remembers, per (base_url, model), whether native tool calling works, so
@@ -226,12 +234,13 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
         # Filter description for the prompt
         filter_bits = []
         f = filters or {}
+        # Only names of tags and folders on recordings in scope (#741)
+        from src.services.library_labels import filter_label_names
+        tag_names, folder_names = filter_label_names(user_id, allowed_ids, f.get('tag_ids'), f.get('folder_ids'))
         if f.get('tag_ids'):
-            names = [t.name for t in Tag.query.filter(Tag.id.in_(f['tag_ids'])).all()]
-            filter_bits.append(f"tags: {', '.join(names)}")
+            filter_bits.append(f"tags: {', '.join(tag_names)}")
         if f.get('folder_ids'):
-            names = [x.name for x in Folder.query.filter(Folder.id.in_(f['folder_ids'])).all()]
-            filter_bits.append(f"folders: {', '.join(names)}")
+            filter_bits.append(f"folders: {', '.join(folder_names)}")
         if f.get('speaker_names'):
             filter_bits.append(f"speakers: {', '.join(f['speaker_names'])}")
         if f.get('date_from') or f.get('date_to'):
@@ -317,10 +326,22 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
         messages = build_messages(mode, memory, history)
 
         started = time_mod.monotonic()
+
+        # The budget is checked between steps, before every tool call and on
+        # every stream chunk. A call already in flight (one tool executor, one
+        # prompt-mode model call, one next() on the provider stream) cannot be
+        # cancelled from this generator, so it can overrun the deadline once;
+        # the LLM client's own request timeout bounds the model waits, and a
+        # tool call is bounded by its query. That residual overrun is the
+        # reason the checks sit around the calls rather than inside them.
+        def budget_spent():
+            return (time_mod.monotonic() - started) > _timeout_seconds()
+
         step_id = 0
         tool_counts = {}
         call_cache = {}
         consecutive_empty_searches = 0
+        keyword_notice_sent = False
         answer_filter = _ThinkingFilter()
 
         language = user_ctx.get('language')
@@ -353,7 +374,7 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
             return events
 
         def execute_tool(name, raw_args):
-            nonlocal step_id, consecutive_empty_searches
+            nonlocal step_id, consecutive_empty_searches, keyword_notice_sent
             step_id += 1
             this_step = step_id
             try:
@@ -366,7 +387,17 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
             events = [_sse({'agent_step': {'id': this_step, 'tool': name, 'name': name,
                                            'icon': tool_icon(name),
                                            'label': label, 'status': 'running'}})]
-            if args is None:
+            if budget_spent():
+                # The tool can run long (a semantic search reads embeddings
+                # and chunks), so it is not started once the budget is gone.
+                # The result is machine-readable and tells the model to
+                # answer from the evidence it already has.
+                result = {'error': 'time budget exhausted; the tool was not run',
+                          'timed_out': True,
+                          'note': 'The answer time budget ran out before this tool could run. Answer with '
+                                  'the evidence already gathered and state clearly what could not be verified. '
+                                  'Do not claim this tool returned anything.'}
+            elif args is None:
                 result = {'error': 'arguments were not valid JSON'}
             elif name not in executors:
                 result = {'error': f"Unknown tool: {name}"}
@@ -384,6 +415,12 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
                         result = {'error': f"tool failed: {e}"}
                     call_cache[cache_key] = result
                     tool_counts[name] = tool_counts.get(name, 0) + 1
+            if tool_ctx.keyword_fallback_reason and not keyword_notice_sent:
+                # A search ran as a keyword search: the browser says so
+                # under the answer (#723), once per answer.
+                keyword_notice_sent = True
+                events.append(_sse({'search_mode': 'keyword',
+                                    'degraded_reason': tool_ctx.keyword_fallback_reason}))
             status, detail = step_result(name, result, language)
             if name in ('search_transcripts', 'search_text'):
                 consecutive_empty_searches = consecutive_empty_searches + 1 if status == 'empty' else 0
@@ -401,8 +438,9 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
 
         max_steps = _max_steps()
         for iteration in range(max_steps + 1):
-            timed_out = (time_mod.monotonic() - started) > _timeout_seconds()
+            timed_out = budget_spent()
             forcing_final = iteration >= max_steps or timed_out
+
             if forcing_final:
                 messages.append({'role': 'system',
                                  'content': 'Step budget exhausted. Answer NOW with the evidence you '
@@ -454,7 +492,19 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
                 calls = {}
                 content_buffer = ''
                 streaming_live = False
+                timed_out_mid_stream = False
                 for chunk in stream:
+                    # The forced-final pass is the answer from the evidence
+                    # gathered so far: it is never cut, or a late turn would
+                    # end with the notice and no answer at all. Its wait is
+                    # bounded by the LLM client's request timeout.
+                    if not forcing_final and budget_spent():
+                        # Stop waiting on the provider once the budget is
+                        # gone. One next() may still block until the provider
+                        # sends its next chunk (bounded by the LLM client's
+                        # request timeout); no chunk after this point is used.
+                        timed_out_mid_stream = True
+                        break
                     if not getattr(chunk, 'choices', None):
                         continue
                     delta = chunk.choices[0].delta
@@ -489,6 +539,40 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
                                     yield _sse({'delta': visible})
                                 if thinking:
                                     yield _sse({'thinking': thinking})
+
+                if timed_out_mid_stream:
+                    # Release the provider stream (a generator accepts close;
+                    # an already-exhausted iterator ignores it) and finish the
+                    # same way a completed answer does: flush the filter,
+                    # append the notice, then the normal closing events.
+                    close = getattr(stream, 'close', None)
+                    if close is not None:
+                        try:
+                            close()
+                        except Exception:
+                            pass
+                    if calls and content_buffer.strip():
+                        # Text that came before tool deltas is thinking, as
+                        # on the completed-stream path.
+                        yield _sse({'thinking': content_buffer.strip()})
+                    elif not streaming_live and content_buffer:
+                        visible, thinking = answer_filter.feed(content_buffer)
+                        if visible:
+                            produced_answer = True
+                            yield _sse({'delta': visible})
+                        if thinking:
+                            yield _sse({'thinking': thinking})
+                    visible, thinking = answer_filter.flush()
+                    if visible:
+                        produced_answer = True
+                        yield _sse({'delta': visible})
+                    if thinking:
+                        yield _sse({'thinking': thinking})
+                    produced_answer = True
+                    yield _sse({'delta': _TIME_BUDGET_NOTICE})
+                    for ev in finish():
+                        yield ev
+                    return
 
                 if calls:
                     if content_buffer.strip():
@@ -562,11 +646,16 @@ def run_inquire_agent(app, user_id, user_ctx, user_message, message_history,
                                      'content': f"TOOL RESULT:\n{result_text}"})
                     continue
 
-                # Final answer (single delta in prompt mode).
-                cleaned = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', raw,
-                                 flags=re.IGNORECASE | re.DOTALL).strip()
+                # Final answer (single delta in prompt mode), split by the
+                # filter of the streams: reasoning and its tags never become
+                # the answer, and a reply of reasoning alone is no answer (#749).
+                parts = _split_thinking(raw)
+                for kind, text in parts:
+                    if kind == 'thinking':
+                        yield _sse({'thinking': text})
+                cleaned = ''.join(text for kind, text in parts if kind == 'delta').strip()
                 produced_answer = True
-                yield _sse({'delta': cleaned or raw})
+                yield _sse({'delta': cleaned or "I could not produce an answer. Please try rephrasing your question."})
                 for ev in finish():
                     yield ev
                 return

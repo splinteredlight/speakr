@@ -151,11 +151,12 @@ def run_daily_maintenance(app):
         from src.services.ownerless_cleanup import run_ownerless_cleanup
         run_ownerless_cleanup()
 
-    # Finished job rows past a week, and jobs of deleted recordings (#625).
-    # A week, because the admin overview counts the failed jobs of the last 7 days.
+    # Completed job rows past 7 days, failed ones past
+    # job_failed_retention_hours (a week by default), and jobs of deleted
+    # recordings (#625).
     try:
         from src.services.job_queue import job_queue
-        job_queue.cleanup_old_jobs(max_age_hours=7 * 24)
+        job_queue.cleanup_old_jobs()
     except Exception as e:
         app.logger.error(f"Error while cleaning up old jobs: {type(e).__name__}")
 
@@ -485,11 +486,15 @@ def run_startup_tasks(app):
         # needs to move up into the block above.
         initialize_file_exporter(app)
 
+        # Not elected either: one log line and a notice that is deduplicated
+        # (#743). Password-reset and verification mail needs APP_BASE_URL.
+        try:
+            from src.services.email import check_account_mail_base_url
+            check_account_mail_base_url()
+        except Exception as e:
+            app.logger.warning(f"Could not check APP_BASE_URL for account mail: {e}")
+
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_AUTO_DELETION": ('enable_auto_deletion', 'ENABLE_AUTO_DELETION', False),
-    "GLOBAL_RETENTION_DAYS": ('global_retention_days', 'GLOBAL_RETENTION_DAYS', 0),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_AUTO_DELETION', 'GLOBAL_RETENTION_DAYS')

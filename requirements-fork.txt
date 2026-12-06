@@ -1,0 +1,8 @@
+# Fork-only Python dependencies (splinteredlight/speakr), kept out of
+# requirements.txt so upstream's requirement and lock files merge untouched.
+# Locked into requirements-fork.lock by scripts/lock-fork-requirements.sh and
+# installed by the Dockerfile after upstream's lock.
+#
+# anthropic: src/services/anthropic_provider.py. Stay on 1.x: the provider is
+# written against the 1.x SDK (no temperature kwarg, httpx2 Timeout).
+anthropic>=1.9,<2

@@ -67,6 +67,22 @@ def _delivery_timeout() -> float:
         return 10.0
 
 
+def _delivery_deadline() -> float:
+    """Total seconds for one delivery attempt: connecting, sending and
+    reading the response (#752). The timeout above bounds each socket
+    operation only, so a receiver that sends a byte now and then could
+    otherwise hold the dispatcher for as long as it likes."""
+    try:
+        return float(os.environ.get('WEBHOOK_DELIVERY_DEADLINE_SECONDS', '30'))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+# Bytes of the response body that are read: enough for the stored preview of
+# 2,000 characters in any UTF-8 text. The rest is never read (#752).
+_RESPONSE_READ_LIMIT = 8192
+
+
 def _max_attempts() -> int:
     try:
         return max(1, int(os.environ.get('WEBHOOK_MAX_ATTEMPTS', '5')))
@@ -113,30 +129,16 @@ def _global_enabled() -> bool:
     return os.environ.get('WEBHOOK_GLOBAL_ENABLED', 'true').lower() != 'false'
 
 
-def _env_backed(key):
-    """An env-backed system setting (System Settings first, then .env)."""
-    from src.models import SystemSetting
-    from src.utils.system_settings import ENV_BACKED_SETTINGS, env_fallback
-    env_var, default = ENV_BACKED_SETTINGS[key][:2]
-    fallback = env_fallback(env_var, default)
-    try:
-        value = SystemSetting.get_setting(key, fallback)
-    except Exception:
-        return fallback
-    return fallback if value is None else value
-
-
 def delivery_retention_days() -> int:
     """webhook_delivery_retention_days; 0 (or less) keeps delivery records without limit."""
-    try:
-        return max(0, int(_env_backed('webhook_delivery_retention_days')))
-    except (TypeError, ValueError):
-        return 30
+    from src.utils import system_settings
+    return max(0, system_settings.get('webhook_delivery_retention_days'))
 
 
 def omit_titles() -> bool:
     """webhook_omit_titles: leave the title and the original filename out of payloads."""
-    return bool(_env_backed('webhook_omit_titles'))
+    from src.utils import system_settings
+    return bool(system_settings.get('webhook_omit_titles'))
 
 
 # The payload fields that name a recording in the words of its owner.
@@ -268,6 +270,63 @@ def _open_pinned_socket(ip, port, timeout, source_address=None, socket_options=N
         raise
 
 
+class _WebhookDeadlineError(requests.ConnectionError):
+    """The delivery attempt ran past its total deadline: a network error,
+    retried like one."""
+
+
+# The deadline of the delivery running on this thread (see _Deadline).
+_active_deadline = threading.local()
+
+
+class _Deadline:
+    """Shuts down the sockets of one delivery attempt when its total time is
+    up, so a read that is blocked or keeps receiving a byte at a time ends
+    (#752). Connections register their sockets as they open them."""
+
+    def __init__(self, seconds):
+        self.expired = False
+        self._socks = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(seconds, 0), self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self):
+        _active_deadline.current = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        _active_deadline.current = None
+        return False
+
+    @staticmethod
+    def _shut(sock):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def add(self, sock):
+        with self._lock:
+            self._socks.append(sock)
+            if self.expired:
+                self._shut(sock)
+
+    def _expire(self):
+        with self._lock:
+            self.expired = True
+            for sock in self._socks:
+                self._shut(sock)
+
+
+def _track_socket(sock):
+    deadline = getattr(_active_deadline, 'current', None)
+    if deadline is not None and sock is not None:
+        deadline.add(sock)
+
+
 class _PinnedConnectionMixin:
     """Connect to the validated addresses of the host instead of resolving it
     again. The URL host stays the HTTP Host header, the TLS SNI name and the
@@ -281,6 +340,11 @@ class _PinnedConnectionMixin:
     _ssrf_allow_private = False
 
     def _new_conn(self):
+        sock = self._open_conn()
+        _track_socket(sock)
+        return sock
+
+    def _open_conn(self):
         if self._ssrf_pins is None:
             return super()._new_conn()
         host = _normalize_host(self.host)
@@ -314,12 +378,14 @@ class _PinnedConnectionMixin:
 class _GuardedHTTPConnection(_PinnedConnectionMixin, HTTPConnection):
     def connect(self):
         super().connect()
+        _track_socket(self.sock)
         _guard_peer(self)
 
 
 class _GuardedHTTPSConnection(_PinnedConnectionMixin, HTTPSConnection):
     def connect(self):
         super().connect()
+        _track_socket(self.sock)
         _guard_peer(self)
 
 
@@ -403,7 +469,10 @@ def _http_post(url, pinned_ips=None, **kwargs):
     Redirects are never followed. Tests patch this function.
 
     Every call is bounded: a caller that passes no timeout (or None) gets the
-    delivery timeout, so a slow destination cannot hold a worker (#568).
+    delivery timeout, so a slow destination cannot hold a worker (#568). The
+    whole attempt also has a total deadline, and only the first
+    _RESPONSE_READ_LIMIT bytes of the response are read; ``resp.text`` holds
+    that part (#752).
     """
     timeout = kwargs.pop('timeout', None)
     if timeout is None:
@@ -418,7 +487,39 @@ def _http_post(url, pinned_ips=None, **kwargs):
         pins={host: list(pinned_ips)},
         allow_private=_host_is_allowlisted(url),
     )
-    return session.post(url, timeout=timeout, **kwargs)
+    with _Deadline(_delivery_deadline()) as deadline:
+        late = f'no response within the delivery deadline of {_delivery_deadline():g} seconds'
+        try:
+            resp = session.post(url, timeout=timeout, stream=True, **kwargs)
+        except requests.RequestException as e:
+            if deadline.expired:
+                raise _WebhookDeadlineError(late) from e
+            raise
+        if deadline.expired:
+            # Headers cut off by the deadline read as complete ones
+            resp.close()
+            raise _WebhookDeadlineError(late)
+        try:
+            resp._content = _read_limited(resp, deadline)
+        finally:
+            resp.close()
+    return resp
+
+
+def _read_limited(resp, deadline):
+    """The first _RESPONSE_READ_LIMIT bytes of the body, or what arrived of
+    them before the deadline. The status is known by then, so a body cut short
+    leaves the attempt as it is."""
+    body = bytearray()
+    try:
+        for chunk in resp.iter_content(chunk_size=1024):
+            body += chunk
+            if len(body) >= _RESPONSE_READ_LIMIT or deadline.expired:
+                break
+    except requests.RequestException:
+        if not deadline.expired:
+            raise
+    return bytes(body[:_RESPONSE_READ_LIMIT])
 
 
 def is_url_safe_for_webhook(url: str, allow_http: bool = False, language=None) -> tuple:
@@ -626,15 +727,15 @@ def _shared_targets(session, event_type, data):
     rid = data.get('recording_id') if isinstance(data, dict) else None
     if not event_type.startswith('recording.') or not rid:
         return []
-    from src import app as app_module
-    if not getattr(app_module, 'ENABLE_INTERNAL_SHARING', False):
+    from src.models import Recording
+    from src.services.recording_access import recipient_ids, sharing_enabled
+    if not sharing_enabled():
         return []
-    from src.models import InternalShare, Recording
+    # Recipients' webhooks hear of a recording once it is completed (spec W6)
     recording = session.get(Recording, rid)
     if recording is None or recording.status != 'COMPLETED':
         return []
-    recipients = [uid for (uid,) in session.query(InternalShare.shared_with_user_id)
-                  .filter(InternalShare.recording_id == rid)]
+    recipients = recipient_ids(rid, session)
     if not recipients:
         return []
     hooks = (session.query(Webhook)
@@ -649,12 +750,13 @@ def enqueue_event(session, user_id, event_type, data):
     shared recordings. Returns the number of deliveries written or merged."""
     subscriptions = session.query(Webhook).filter_by(user_id=user_id, enabled=True).all()
     targets = [(w, user_id) for w in subscriptions if event_type in w.event_list]
-    if targets and isinstance(data, dict) and any(field in data for field in TITLE_FIELDS) and omit_titles():
-        # The receiver identifies the recording by recording_id.
-        data = {key: value for key, value in data.items() if key not in TITLE_FIELDS}
     targets += _shared_targets(session, event_type, data)
     if not targets:
         return 0
+    # Applies to every delivery of the event, the recipients' webhooks
+    # included (#745). The receiver identifies the recording by recording_id.
+    if isinstance(data, dict) and any(field in data for field in TITLE_FIELDS) and omit_titles():
+        data = {key: value for key, value in data.items() if key not in TITLE_FIELDS}
     event_id = str(uuid.uuid4())
     first_attempt_at = datetime.utcnow()
     created = 0

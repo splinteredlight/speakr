@@ -6,10 +6,10 @@ Speakr is a powerful self-hosted transcription platform that helps you capture, 
   <img src="assets/images/screenshots/main-view.png" alt="Main Interface" style="border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
 </div>
 
-!!! success "Latest Release: v0.11.7: SSO account linking fix, player reload after conversion, faster startup"
-    Pending SSO account links are completed only for the user who requested the link. The players are reloaded with the new file after a conversion or trim. The Loading overlay is removed before the startup requests are completed.
+!!! success "Latest Release: v0.11.12: admin Jobs tab, background assembly of large uploads"
+    Full administrators have a new Jobs tab with the background jobs of every account, where jobs can be filtered, retried, canceled and removed. Failed and completed jobs are kept for seven days. A large upload sent in parts is assembled in the background, and the recording list and Ambrose search on the Ask page are faster in large libraries.
 
-    See the [full release notes](https://github.com/murtaza-nasir/speakr/releases/tag/v0.11.7) for details.
+    See the [full release notes](https://github.com/murtaza-nasir/speakr/releases/tag/v0.11.12) for details.
 
 ## Quick Navigation
 
@@ -68,8 +68,8 @@ Speakr takes a recording from raw audio to organized, searchable, shareable know
   <div class="feature-card">
     <h4>Transcribe</h4>
     <ul>
-      <li><a href="features#multi-engine-support">Bring your own engine: WhisperX, OpenAI, Mistral, custom ASR</a></li>
-      <li><a href="features#speaker-diarization">Speaker diarization</a> and <a href="features#speaker-management">voice profiles</a> (WhisperX backend)</li>
+      <li><a href="features#multi-engine-support">Bring your own engine: WhisperX, OpenAI, Mistral, AssemblyAI, Tencent, audio.cpp and custom ASR</a></li>
+      <li><a href="features#speaker-diarization">Speaker diarization</a> and <a href="features#speaker-management">voice profiles</a> (every backend that returns speaker embeddings, such as WhisperX or OpenASR from openasr#379 onward)</li>
       <li><a href="features#language-support">Auto-detect plus the full Whisper language list</a></li>
       <li>Custom vocabulary and hotwords (most effective with WhisperX)</li>
     </ul>
@@ -80,7 +80,7 @@ Speakr takes a recording from raw audio to organized, searchable, shareable know
     <ul>
       <li><a href="features#automatic-summarization">Customizable AI summaries</a></li>
       <li>Event extraction and per-recording chat</li>
-      <li><a href="user-guide/inquire-mode">Inquire Mode: semantic search across everything</a></li>
+      <li><a href="user-guide/inquire-mode">Ask Ambrose: semantic search across everything</a></li>
     </ul>
   </div>
 
@@ -128,29 +128,25 @@ Learn more about [audio synchronization features](user-guide/transcripts.md#audi
 
 ## Latest Updates
 
-!!! info "Version 0.11.1 - User table sorting, audit log refresh, file labels in the log"
-    - **Administration** - Sorting for every column of the user management table, a Refresh button in the audit log, and audit log exports as snapshots.
-    - **Logs** - An identifier for every file, and the recording id where it is known.
-    - **Fixes** - Stored paths with the original file name in error text and tracebacks, and three lines with tag or speaker names.
+!!! info "Version 0.11.12 - admin Jobs tab, background assembly of large uploads"
+    - Full administrators have a new Jobs tab with the background jobs of every account, where jobs can be filtered, retried, canceled and removed.
+    - Failed and completed jobs are kept for seven days, and the period for failed jobs can be changed with `job_failed_retention_hours`.
+    - A large upload sent in parts is assembled in the background after the last part is received.
+    - The recording list and Ambrose search on the Ask page are faster in large libraries.
 
-!!! info "Version 0.11.0 - Phone layout, processing queue, audit log, keyboard shortcuts"
-    The audit log is on after the upgrade. Read the Upgrading section of the release notes for the audit log settings, incognito, webhook delivery records and the admin routes.
+!!! info "Version 0.11.11 - AssemblyAI model change, Latvian, private notes for share recipients"
+    - Latvian is available as an interface language.
+    - Hotwords are sent to AssemblyAI in the format that its new default model accepts, and long uploads to AssemblyAI no longer time out after 60 seconds.
+    - Share recipients no longer see the owner's private notes in the notes download, in API search or in Ambrose.
+    - Switches in `.env` that are set to `1` or `yes` are now on, as those set to `true` are.
 
-    - **Interface** - A rebuilt phone layout, a new processing queue with cancel, notifications in one color per type, and keyboard shortcuts.
-    - **Administration** - An audit log with filters and export, a Last active column, and four optional settings.
-    - **Privacy** - Metadata-only logging for incognito, ids in place of names in the log, and a documentation page on stored and logged data.
-    - **Fixes** - User deletion on PostgreSQL, and titles of other users' failed recordings in admin answers.
-
-!!! info "Version 0.10.23-alpha - Segment editor with a timeline, long transcripts, group creation"
-    No action is required. A security fix for public share pages is included. Read the Upgrading section of the release notes for the changes to WhisperX jobs, user search, sharing through the API and API v1.
-
-    - **Editing** - A timeline with the waveform, drag editing, undo and redo, and drafts in the segment editor.
-    - **Long transcripts** - Fast display on the recording page, on public share links and in Identify speakers, with a find bar on Ctrl+F.
-    - **Administration** - Settings for who can create groups and who users can find when sharing, and asynchronous WhisperX jobs.
-    - **Fixes** - Shared summaries and notes on public links, voice-match suggestions, and the recording shown after quick selection.
+!!! info "Version 0.11.10 - Kept spans of copies, download extensions, Cloudflare reload fix"
+    - Each entry in the copies dialog shows the kept span and length of that copy, and copies with the same audio are marked.
+    - A downloaded recording ends in the extension of the stored format, and non-ASCII characters in download names are kept.
+    - When a script is added to each page by a proxy, such as Cloudflare Web Analytics, the sign-in page is no longer reloaded repeatedly.
 
 !!! note "Earlier releases"
-    Release notes for v0.10.22 and earlier are on the [GitHub Releases page](https://github.com/murtaza-nasir/speakr/releases).
+    Release notes for earlier versions are on the [GitHub Releases page](https://github.com/murtaza-nasir/speakr/releases).
 
 ## Getting Help
 

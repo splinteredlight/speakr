@@ -31,12 +31,12 @@ file's existence on disk is confirmed, so subscribers don't see
 misleading started→failed sequences for jobs that abort immediately
 (e.g. the audio file was deleted between upload and worker pickup).
 
-`recording.transcription.completed` fires only when the recording did not
-end `FAILED`. When the automatic summary that runs after a transcription
-fails, the transcript is kept and the recording is `FAILED`: subscribers
-receive `recording.summary.failed` and no `recording.transcription.completed`
-for that run. A later summary reprocess that succeeds sends
-`recording.summary.completed`.
+`recording.transcription.completed` fires when the transcript is stored and
+the recording reaches `COMPLETED`, including when the automatic summary that
+follows fails. In that case the transcript is kept, the recording stays
+`COMPLETED`, and subscribers receive `recording.summary.failed` followed by
+`recording.transcription.completed`. A later summary reprocess that succeeds
+sends `recording.summary.completed`.
 
 A transcription that returned no text also ends `FAILED`, without a
 transcript and without a retry, since silent audio would come back empty
@@ -293,6 +293,7 @@ payloads.
 | `WEBHOOK_GLOBAL_ENABLED` | `true` | Admin kill switch. Set to `false` to disable all dispatch system-wide. |
 | `WEBHOOK_MAX_PER_USER` | `10` | Hard cap on webhooks per user. |
 | `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10` | Per-attempt HTTP timeout. |
+| `WEBHOOK_DELIVERY_DEADLINE_SECONDS` | `30` | Total time for one attempt, from connecting to reading the response. The first 8 KB of the response are read; 2,000 characters of them are stored. |
 | `WEBHOOK_MAX_ATTEMPTS` | `5` | Retry cap before `permanent_failure`. |
 | `WEBHOOK_AUTOPAUSE_FAILURES` | `10` | Consecutive failures before auto-pause. |
 | `WEBHOOK_DISPATCHER_INTERVAL_SECONDS` | `5` | How often the dispatcher polls for due deliveries. |
@@ -331,9 +332,9 @@ or an API token. The OpenAPI schema documents every field.
 ## Operational notes
 
 - The dispatcher runs in a daemon thread inside the Speakr web process.
-  In multi-worker Gunicorn setups, every worker runs its own dispatcher;
-  the dispatcher polls the database with a small batch limit so the
-  total outbound throughput is naturally bounded.
+  In multi-worker Gunicorn setups, one process is elected to run it, so
+  each delivery is posted once. The dispatcher polls the database with a
+  small batch limit, which bounds outbound throughput.
 - `webhook_delivery` rows are removed after
   `webhook_delivery_retention_days` (default 30). See
   [Retention of delivery records](#retention-of-delivery-records).

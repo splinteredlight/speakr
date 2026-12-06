@@ -13,7 +13,8 @@ from datetime import datetime
 
 from src.database import db
 from src.models import Recording
-from src.services.embeddings import basic_text_search_chunks, semantic_search_chunks
+from src.services.embeddings import (basic_text_search_chunks, semantic_search_chunks, search_mode_of,
+                                     SEARCH_MODE_KEYWORD)
 from src.utils.search import LIKE_ESCAPE, contains_pattern, transcript_contains
 
 
@@ -29,13 +30,16 @@ def _truncate_to_tokens(text, cap_tokens, pagination_hint=None):
     return text[:cap_chars] + marker
 
 
-def _recording_brief(rec, zone=None):
+def _recording_brief(rec, user_id, zone=None):
+    """has_notes is about the user's own notes: on a shared recording their
+    personal notes, never the owner's."""
+    from src.services.recording_state import user_notes_by_id
     d = {
         'recording_id': rec.id,
         'title': rec.title or 'Untitled Recording',
         'has_transcript': bool(rec.transcription),
         'has_summary': bool(rec.summary),
-        'has_notes': bool(rec.notes),
+        'has_notes': bool((user_notes_by_id(rec, user_id) or '').strip()),
     }
     if rec.meeting_date:
         from src.utils.timezones import to_local, user_timezone
@@ -90,6 +94,9 @@ class ToolContext:
         # prompt's length limit can be cited like the prompt's own lines.
         self.marked_ids = set(marked_ids or ())
         self._labels = None
+        # Why a semantic search of this request ran as a keyword search
+        # (the embeddings are unavailable, #723); None while none did.
+        self.keyword_fallback_reason = None
 
     @property
     def labels(self):
@@ -150,21 +157,34 @@ def tool_search_transcripts(ctx, args):
 
     from src.utils.timezones import to_local, user_timezone_by_id
     _zone = user_timezone_by_id(ctx.user_id)
+    # Chunk ids whose score is a keyword match ratio, not a similarity (#723).
+    keyword_ids = set()
     if mode == 'keyword':
         results = basic_text_search_chunks(ctx.user_id, query, filters, top_k)
         search_type = 'keyword'
+        keyword_ids = {c.id for c, _s in results if c}
     else:
         results = semantic_search_chunks(ctx.user_id, query, filters, top_k)
         search_type = 'semantic'
+        search_mode, reason = search_mode_of(results)
+        if search_mode == SEARCH_MODE_KEYWORD:
+            # The embeddings are unavailable: the search ran as a keyword
+            # search, and the person is told so (inquire_agent.py).
+            search_type = 'keyword'
+            keyword_ids = {c.id for c, _s in results if c}
+            if ctx.keyword_fallback_reason is None:
+                ctx.keyword_fallback_reason = reason or 'embeddings_unavailable'
         # Semantic misses are not proof of absence: exact terms, acronyms and
-        # rare tokens ("MR rate") can rank poorly in embedding space (and the
-        # embedding API may be degraded). In auto mode, back an empty or thin
-        # semantic result with a literal keyword pass over the same scope.
-        if mode == 'auto' and len(results) < 2:
+        # rare tokens ("MR rate") can rank poorly in embedding space. In auto
+        # mode, back an empty or thin semantic result with a literal keyword
+        # pass over the same scope.
+        elif mode == 'auto' and len(results) < 2:
             keyword_results = basic_text_search_chunks(ctx.user_id, query, filters, top_k)
             if keyword_results:
                 seen = {c.id for c, _s in results if c}
-                results = list(results) + [(c, s) for c, s in keyword_results if c and c.id not in seen]
+                added = [(c, s) for c, s in keyword_results if c and c.id not in seen]
+                keyword_ids = {c.id for c, _s in added}
+                results = list(results) + added
                 search_type = 'semantic+keyword'
 
     hits = []
@@ -180,7 +200,7 @@ def tool_search_transcripts(ctx, args):
             'seek_seconds': int(chunk.start_time) if chunk.start_time is not None else None,
             'chunk_index': chunk.chunk_index,
             'snippet': chunk.content,
-            'similarity': round(float(similarity), 3),
+            ('keyword_score' if keyword_ids and chunk.id in keyword_ids else 'similarity'): round(float(similarity), 3),
             **_label_fields(ctx, chunk.recording_id),
         })
     out = {'query': query, 'search_type': search_type, 'result_count': len(hits), 'results': hits}
@@ -221,7 +241,7 @@ def tool_list_recordings(ctx, args):
     out = {
         'total_in_scope': total,
         'returned': len(recs),
-        'recordings': [{**_recording_brief(r, _zone), **_label_fields(ctx, r.id)} for r in recs],
+        'recordings': [{**_recording_brief(r, ctx.user_id, _zone), **_label_fields(ctx, r.id)} for r in recs],
     }
     if notes:
         out['note'] = ' '.join(notes)
@@ -304,13 +324,14 @@ def tool_get_notes(ctx, args):
     rec, err = ctx.check_scope(args.get('recording_id'))
     if err:
         return {'error': err}
-    # Decision (2026-08-28): only the user's OWN notes, never notes on
-    # recordings shared with them, regardless of toggles.
-    if rec.user_id != ctx.user_id:
-        return {'error': "Notes are only available on your own recordings"}
-    if not rec.notes:
-        return {'error': f"Recording {rec.id} has no notes"}
-    return {'recording_id': rec.id, 'title': rec.title, 'notes': rec.notes}
+    # Decision (2026-08-28): only the user's OWN notes, never the owner's
+    # notes of a recording shared with them; there the user's own personal
+    # notes (Recording.get_user_notes), as in the detail view.
+    from src.services.recording_state import user_notes_by_id
+    notes = user_notes_by_id(rec, ctx.user_id)
+    if not (notes or '').strip():
+        return {'error': f"Recording {rec.id} has no notes of yours"}
+    return {'recording_id': rec.id, 'title': rec.title, 'notes': notes}
 
 
 def tool_get_recording_metadata(ctx, args):
@@ -318,7 +339,7 @@ def tool_get_recording_metadata(ctx, args):
     if err:
         return {'error': err}
     from src.utils.timezones import user_timezone_by_id
-    info = _recording_brief(rec, user_timezone_by_id(ctx.user_id))
+    info = _recording_brief(rec, ctx.user_id, user_timezone_by_id(ctx.user_id))
     # Only the tags and folder this user can see.
     info.update(_label_fields(ctx, rec.id))
     return info
@@ -485,18 +506,18 @@ def tool_search_text(ctx, args):
         hit.update(_label_fields(ctx, rec.id))
         return hit
 
+    from src.services.recording_state import user_notes_by_id, user_notes_condition
     hits = []
-    for field, column, extra in (('title', Recording.title, None),
-                                 ('summary', Recording.summary, None),
-                                 # Only the user's own notes (get_notes rule).
-                                 ('notes', Recording.notes, Recording.user_id == ctx.user_id)):
+    for field, condition in (('title', matches(Recording.title)),
+                             ('summary', matches(Recording.summary)),
+                             # Only the user's own notes (get_notes rule)
+                             ('notes', user_notes_condition(Recording, ctx.user_id, matches))):
         if field not in fields:
             continue
-        rq = Recording.query.filter(Recording.id.in_(ids), matches(column))
-        if extra is not None:
-            rq = rq.filter(extra)
+        rq = Recording.query.filter(Recording.id.in_(ids), condition)
         for rec in rq.order_by(Recording.meeting_date.desc()).limit(top_k).all():
-            hits.append({**base(rec), 'field': field, 'snippet': _snippet(getattr(rec, field), terms)})
+            text = user_notes_by_id(rec, ctx.user_id) if field == 'notes' else getattr(rec, field)
+            hits.append({**base(rec), 'field': field, 'snippet': _snippet(text, terms)})
 
     cap = SEARCH_TEXT_PER_RECORDING
     shown, more = {}, set()
@@ -1009,7 +1030,7 @@ def build_toolbox(availability, tool_names=None):
     if availability.get('notes'):
         tools.append((
             'get_notes', tool_get_notes,
-            'Read the user\'s own notes on one recording (only available on recordings they own).',
+            'Read the user\'s own notes on one recording (on a recording shared with them, their personal notes).',
             {'type': 'object',
              'properties': {'recording_id': {'type': 'integer'}},
              'required': ['recording_id']}))

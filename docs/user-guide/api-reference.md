@@ -209,6 +209,8 @@ Both addresses are available without signing in, by design. They describe the en
 
 Every operation in the specification has an `operationId`, which is required to add Speakr to Open WebUI as an OpenAPI tool server. When the specification is fetched with a scoped token, it lists only the operations that token may call, so a tool server built from it offers only those tools. A full token or a signed-in browser session receives every operation.
 
+`POST /api/v1/tokens/exchange` is intentionally absent from the published specification. It is documented above for SSO clients that need to create an API token, and it should not be offered as a generic tool.
+
 <div style="max-width: 90%; margin: 1.5em auto;">
   <img src="../../assets/images/screenshots/api-swagger-ui.png" alt="Swagger UI Documentation" style="border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
   <p style="text-align: center; margin-top: 0.5rem; font-style: italic; color: #666;">Interactive API documentation with Swagger UI at /api/v1/docs</p>
@@ -243,6 +245,8 @@ When Open WebUI and Speakr sign users in through the same OIDC provider, each Op
 3. Each user signs in to Open WebUI through SSO. Each tool call is then made with that user's own access token, so only that user's recordings can be reached, with the scopes set in `sso_api_scopes`.
 
 The provider must issue JWT access tokens; opaque access tokens are not supported. Each user must have signed in to Speakr with SSO at least once, so that the Speakr account is linked to the SSO identity. The specification is fetched without a user token, so the tool list contains every operation, and a call to an operation outside `sso_api_scopes` gets `403` with `"code": "insufficient_scope"`.
+
+With Microsoft Entra ID, more steps are needed in Entra, in Open WebUI and in Speakr. See [Entra ID with Open WebUI](../admin-guide/sso-setup.md#entra-id-with-open-webui).
 
 ---
 
@@ -302,6 +306,8 @@ GET /api/v1/stats
   }
 }
 ```
+
+`recordings.pending` counts recordings that are `PENDING` or `QUEUED`, and `recordings.processing` counts recordings that are `STITCHING`, `PROCESSING` or `SUMMARIZING`.
 
 ??? example "gethomepage.dev Widget Configuration"
     ```yaml
@@ -410,7 +416,7 @@ Upload a recording as multipart form-data and immediately queue transcription.
 | `file` | file | yes | Audio or video file |
 | `title` | string | no | Title. Without it, the title comes from your title settings once the transcript exists. |
 | `participants` | string | no | Comma-separated names, at most 500 characters |
-| `meeting_date` | string | no | ISO 8601. Takes precedence over every other date source. |
+| `meeting_date` | string | no | An ISO 8601 date or date-time from 1800 to 2100. Takes precedence over every other date source. A date-time without a zone is read as UTC; a date alone is stored as noon UTC. Another value gives `400` with the code `invalid_meeting_date`, and nothing is stored. |
 | `file_last_modified` | string | no | The file's last-modified time in milliseconds since the epoch. Used when `meeting_date` is absent and no date is read from the file name. |
 | `notes` | string | no | Notes |
 | `folder_id` | integer | no | Folder (your own or a group folder you belong to) |
@@ -579,11 +585,11 @@ GET /api/v1/recordings
 |-----------|------|---------|-------------|
 | `page` | integer | 1 | Page number |
 | `per_page` | integer | 25 | Items per page (max: 100) |
-| `status` | string | `all` | Filter: `all`, `pending`, `processing`, `completed`, `failed` |
+| `status` | string | `all` | Filter: `all`, `pending` (`PENDING` or `QUEUED`), `processing` (`STITCHING`, `PROCESSING` or `SUMMARIZING`), `completed`, `failed` |
 | `sort_by` | string | `created_at` | Sort field: `created_at`, `meeting_date`, `title`, `file_size`, `status`, `updated_at` |
 | `sort_order` | string | `desc` | Sort order: `asc`, `desc` |
-| `date_from` | string | - | Filter from date (ISO format, 1900 to 2100) |
-| `date_to` | string | - | Filter to date (ISO format, 1900 to 2100); a date alone includes that whole day |
+| `date_from` | string | - | Filter from date (ISO format, 1800 to 2100) |
+| `date_to` | string | - | Filter to date (ISO format, 1800 to 2100); a date alone includes that whole day |
 | `date_field` | string | `created_at` | What `date_from` and `date_to` filter: `created_at` or `meeting_date` |
 | `updated_since` | string | - | Only recordings changed after this time (ISO 8601). Deletions are not listed; use the [changes feed](#changes-feed) for those. |
 | `external_system`, `external_ref`, `external_kind` | string | - | Only recordings that carry this [external reference](#external-references) of yours (`external_kind` optional) |
@@ -597,7 +603,7 @@ GET /api/v1/recordings
 | `folder_id` | string | - | Filter by folder. Pass an integer folder ID to list recordings in that folder, or the literal `none` to list recordings not in any folder. Requires folders to be enabled. |
 | `include_children` | boolean | `false` | With `folder_id`, include recordings assigned to all descendant folders. |
 
-A `date_from` or `date_to` that is not an ISO date or date-time from 1900 to 2100 (`9999-99-99`, `2026-02-30`) gives `400` with the code `invalid_parameter`, as a bad `updated_since` or `folder_id` does; it is not ignored.
+A `date_from` or `date_to` that is not an ISO date or date-time from 1800 to 2100 (`9999-99-99`, `2026-02-30`) gives `400` with the code `invalid_parameter`, as a bad `updated_since` or `folder_id` does; it is not ignored.
 
 The answer has a weak `ETag`; send it back in `If-None-Match` with the same query parameters, and an unchanged page answers `304 Not Modified` (see [Conditional Requests](#conditional-requests)).
 
@@ -921,6 +927,8 @@ A `template_id` that is not one of your templates returns `404` with the code `t
     }
     ```
 
+Each segment is one cue in `srt` and `vtt`: blank lines in its text are left out, and a `-->` in the text is written as `->` in SRT and `--&gt;` in WebVTT.
+
 ### Get Summary
 
 ```http
@@ -988,6 +996,7 @@ GET /api/v1/recordings/{id}/status
 
 | Status | Description |
 |--------|-------------|
+| `STITCHING` | The chunks of a live recording are being joined into one file |
 | `PENDING` | Waiting in queue |
 | `QUEUED` | Waiting for conversion or transcription (see `stage`) |
 | `PROCESSING` | Transcription in progress |
@@ -1038,9 +1047,11 @@ PATCH /api/v1/recordings/{id}
 }
 ```
 
-All fields are optional. `title`, `participants`, `notes` and `summary` are strings or `null`. `participants` is at most 500 characters, `notes` and `summary` at most 200,000 each; a longer `title` is cut to 200. A value of another type, or a longer one, gives `400` with the code `invalid_parameter` and changes nothing. The same limits apply to Replace Notes and Replace Summary. Set `folder_id` to an integer to move the recording into that folder (you must have access to the target folder), or to `null` to remove it from any folder. `folder_id` requires folders to be enabled.
+All fields are optional. `title`, `participants`, `notes` and `summary` are strings or `null`. `participants` is at most 500 characters, `notes` and `summary` at most 200,000 each; a longer `title` is cut to 200. A value of another type, or a longer one, gives `400` with the code `invalid_parameter` and changes nothing. The same limits apply to Replace Notes and Replace Summary. Set `folder_id` to an integer to move the recording into that folder (you must have access to the target folder), or to `null` to remove it from any folder. Moving a recording into a folder requires folders to be enabled; `null` also works while they are off, and ends the shares the folder gave.
 
-On a recording shared with you, `is_inbox`, `is_highlighted` and `is_archived` are your own values: setting them changes them for you only, and the owner's values stay as they are. The response and `GET /api/v1/recordings/{id}` show your values.
+`meeting_date` is read as on [Upload Recording](#upload-recording): an ISO 8601 date or date-time from 1800 to 2100, a date-time without a zone as UTC, a date alone as noon UTC. `null`, `""` or blanks remove the date. Another value gives `400` with the code `invalid_meeting_date` and changes nothing.
+
+On a recording shared with you, `is_inbox`, `is_highlighted`, `is_archived` and `notes` are your own values: setting them changes them for you only, and the owner's values stay as they are. The response and `GET /api/v1/recordings/{id}` show your values. `notes` on a recording shared with you are your personal notes, as with Replace Notes. These four fields need view access only, as in the web app; a request with any other field needs edit access (`403 permission_denied` otherwise, with nothing changed).
 
 ### Replace Notes
 
@@ -1075,6 +1086,34 @@ PUT /api/v1/recordings/{id}/summary
   "summary": "## New Summary\n- Point 1..."
 }
 ```
+
+### Regenerate Title
+
+```http
+POST /api/v1/recordings/{id}/regenerate_title
+```
+
+**Scope:** `process`
+
+Regenerates the automatic title from the stored transcript, using the same
+naming template and title step as processing. Requires edit access. When the
+title needs an LLM call, the recording must have a usable transcript and a
+text model must be configured.
+
+**Response:**
+
+```json
+{
+  "success": true,
+  "title": "Weekly project review",
+  "recording": {}
+}
+```
+
+`400` means there is no usable transcript for a title, or that the recording
+is processing or waiting to be processed (`recording_already_processing`),
+`403` means the caller cannot edit the recording, `404` means the recording does not exist, `503`
+means no text model is configured, and `500` means title generation failed.
 
 ### Delete Audio, Keep Transcript
 
@@ -1136,7 +1175,7 @@ Only the recording's owner can create a link. Without `force_new`, the newest li
 | `share_notes` | `false` | Show the owner's notes. Off unless asked (the web dialog defaults to on). |
 | `force_new` | `false` | Create a new link even when one exists |
 | `update_existing` | `false` | Give a reused link the flags of this request. Without it a reused link keeps its flags, and `flags_differ` says when they differ from the request. |
-| `expires_in_days` | none | 1 to 3650; after that the link answers `404` |
+| `expires_in_days` | none | 1 to 3650; after that the link answers `404`. Applied only when a new link is created: a reused link keeps its existing expiration. |
 
 `201` for a new link, `200` for a reused one:
 
@@ -1150,9 +1189,11 @@ Only the recording's owner can create a link. Without `force_new`, the newest li
 }
 ```
 
-`active` is `false` while the link is answered with `404`: public sharing is turned off, your account no longer has the permission to share publicly, or the link has expired. The link is kept, and it is served again when the administrator turns public sharing on again or returns the permission.
+`active` is `false` while the link is answered with `404`: public sharing is turned off, your account no longer has the permission to share publicly, or the link has expired. The link is kept, and it is served again when the administrator turns public sharing on again or returns the permission. An expired link stays expired.
 
-`403` with `code` `feature_disabled` (public sharing is off), `not_permitted` (your account may not create public links) or `https_required` (the link would not be an HTTPS link: when `APP_BASE_URL` is set, its scheme decides and links use that address; otherwise the request must arrive over HTTPS, and behind a reverse proxy Speakr reads `X-Forwarded-Proto`, see `TRUSTED_PROXY_HOPS` and `TRUSTED_PROXIES`).
+`expires_in_days` is read only on the path that creates a link. Without `force_new`, the answer is an existing link and its `expires_at` is unchanged, even when the request sent a different number of days. To get a link with a new expiration, send `force_new: true`; the earlier link keeps its own expiry and continues to work until it expires or is revoked.
+
+`403` with `code` `feature_disabled` (public sharing is off), `not_permitted` (your account may not create public links) or `https_required` (the link would not be an HTTPS link: when `APP_BASE_URL` is set, its scheme decides and links use that address; otherwise the request must arrive over HTTPS, and behind a reverse proxy Speakr reads `X-Forwarded-Proto`, see `TRUSTED_PROXY_HOPS` and `TRUSTED_PROXIES`). Creation does not check that the instance is reachable from the internet; the link only opens from a network that can reach its address.
 
 ### List Share Links
 
@@ -1184,7 +1225,7 @@ GET /api/v1/search
 
 **Scope:** `read`
 
-Finds words in the titles, participants, notes, summaries and transcripts of your recordings, with the time and speaker of each transcript hit. Keyword search works on every installation; semantic search needs Inquire mode.
+Finds words in the titles, participants, notes, summaries and transcripts of your recordings, with the time and speaker of each transcript hit. Keyword search works on every installation; semantic search needs Ask Ambrose (`ENABLE_INQUIRE_MODE`).
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -1230,7 +1271,8 @@ Finds words in the titles, participants, notes, summaries and transcripts of you
 - `score` is the share of the query words in the hit times a weight per field (title 1.0, summary 0.9, notes and participants 0.8, transcript 0.7). Ties go to the newer recording.
 - Keyword mode reads at most the 200 newest matching recordings per request.
 - Semantic hits come from the Inquire index: `field` is `transcript`, `segment_index` is `null`, `score` is the similarity. The query text is sent to the embedding model of the instance; `GET /api/v1/capabilities` reports `features.search.semantic` and `models_local`.
-- `mode=semantic` on an instance without Inquire mode: `409` with `"code": "semantic_unavailable"`.
+- `mode=semantic` on an instance without Ask Ambrose (`ENABLE_INQUIRE_MODE` off): `409` with `"code": "semantic_unavailable"`.
+- When the embedding provider is unavailable during a semantic search, a keyword search is run instead. The response then has `"mode_used": "keyword"` and a `degraded_reason`, such as `embedding_api_unavailable`, and `score` is the share of the query words in the hit.
 - Limit: 30 requests per minute per token (`API_SEARCH_RATE_LIMIT`).
 
 ## Tags
@@ -1336,9 +1378,9 @@ POST /api/v1/recordings/{id}/tags
 }
 ```
 
-Adds the tags after the ones already on the recording. Needs edit access to the recording. A group tag can be applied by the recording's owner or a group admin.
+Adds the tags after the ones already on the recording, by the rules of the web app. Your own personal tag needs view access to the recording, so a recipient of a view-only share can add it. A group tag needs a member of the group who owns the recording or administers the group, with edit access. Another user's personal tag cannot be added. A tag you may not add is left out and reported in `errors`.
 
-**Tags that share.** A group tag with *auto-share on apply* (or *share with group lead*) shares a completed recording with the group, as in the web app: admins get edit access, members read access. A scoped token needs the `share` scope for such a tag; without it the request gets `403 insufficient_scope` and nothing changes.
+**Tags that share.** A group tag with *auto-share on apply* (or *share with group lead*) shares a completed recording with the group, as in the web app: admins get edit access, members read access; a recording still processing is shared when processing completes. A scoped token needs the `share` scope for such a tag, on this route, on `PUT`, on the batch update (`add_tag_ids`) and on an upload (`tag_ids`); without it the request gets `403 insufficient_scope` and nothing changes.
 
 ### Set Recording Tags
 
@@ -1348,7 +1390,7 @@ PUT /api/v1/recordings/{id}/tags
 
 **Scope:** `write`
 
-Sets the recording's tags to exactly this list, in this order. The access and sharing rules of Add Tags apply. Tags of other users that you cannot see stay on the recording.
+Sets the recording's tags to exactly this list, in this order. A new tag follows the rules of Add Tags, and a tag left out follows the rules of Remove Tag. A tag you can see but may not remove stays on the recording, and so do the tags you cannot see (other users' personal tags and the tags of groups you are not in; the owner removes such a group tag with Remove Tag). A tag already on the recording can be listed to keep it. Without edit access, the tags already on the recording keep their order and new tags go after them. `tags` in the response lists the tags you can see after the change.
 
 ```json
 {"tag_ids": [3, 9]}
@@ -1373,6 +1415,8 @@ DELETE /api/v1/recordings/{id}/tags/{tag_id}
 ```
 
 **Scope:** `write`
+
+The rules of Add Tags apply: you remove your own personal tag with view access, and a group tag needs a member of the group who owns the recording or administers the group, with edit access. The owner of a recording may also remove any group tag from it, including a tag of a group the owner is not in. Another user's personal tag stays. A refusal gives `403` with the reason in `code` (`personal_tag_remove_own_only`, `group_tag_remove_restricted`, `group_tag_remove_denied`, `tag_access_denied`); a tag that is not on the recording gives `404 tag_not_on_recording`. The shares a group tag gave end with it, unless another group tag or a group folder still gives them.
 
 ---
 
@@ -1505,6 +1549,74 @@ Returns the people in the recording with voice-based identification suggestions.
 ```
 
 ---
+
+### Assign Speaker Names
+
+```http
+PUT /api/v1/recordings/{id}/speakers/assign
+```
+
+**Scope:** `write`
+
+Assigns names to the diarization labels in a recording. Requires edit access.
+Each value in `speaker_map` is either a name or an object with `name` and
+`isMe`. A diarization label given as the name is accepted as text and does not
+create a saved speaker or voice sample. Set `regenerate_summary` to queue a new
+summary after the names change. On a recording that is processing or waiting
+to be processed, the names are saved and the summary is queued when the
+processing ends: `summary_queued` is `false` and `summary_deferred` says so
+(`error` and the code `summary_follow_up_deferred`). A summary that starts
+after the change reads the new names, so none is queued after it. Otherwise
+`summary_deferred` is `null`.
+
+**Request Body:**
+
+```json
+{
+  "speaker_map": {
+    "SPEAKER_00": "Jane Doe",
+    "SPEAKER_01": {"name": "Bob", "isMe": false}
+  },
+  "regenerate_summary": false
+}
+```
+
+**Response:**
+
+```json
+{
+  "success": true,
+  "message": "Speakers updated.",
+  "recording": {"id": 123, "title": "Weekly sync", "participants": "Jane Doe, Bob", "status": "COMPLETED"},
+  "summary_queued": false,
+  "summary_deferred": null,
+  "embeddings_updated": 2,
+  "snippets_created": 2
+}
+```
+
+`400` means `speaker_map` is missing or invalid, or that the transcription of
+the recording has not finished (`transcript_not_ready_for_edit`: the recording
+is waiting to be transcribed or is being transcribed, and the new transcript
+would replace the names); `403` means edit access is required, and `404` means
+the recording does not exist.
+
+### Identify Speakers
+
+```http
+POST /api/v1/recordings/{id}/speakers/identify
+```
+
+**Scope:** `process`
+
+Uses the chat model to suggest names from the transcript context. It returns
+suggestions only and does not change the recording. The response contains a
+`speaker_map` in the same shape accepted by [Assign Speaker Names](#assign-speaker-names).
+
+View access to the recording is enough. A recording without a transcript or
+with an unsupported transcript format answers `400`, and so does a recording
+that is processing or waiting to be processed (`recording_already_processing`).
+`503` means no text model is configured.
 
 ## Processing Operations
 
@@ -1646,7 +1758,7 @@ POST /api/v1/inquire
 
 **Scope:** `process`
 
-Answers a question from the recordings you can read, with Inquire's search (and the Inquire agent when the administrator turned it on). Needs Inquire mode on the instance (`403 feature_disabled` otherwise).
+Answers a question from the recordings you can read, with the search behind Ask Ambrose (and its agent when the administrator turned it on). Needs `ENABLE_INQUIRE_MODE` on the instance (`403 feature_disabled` otherwise).
 
 ```json
 {
@@ -1663,7 +1775,7 @@ Answers a question from the recordings you can read, with Inquire's search (and 
 - `history`: the earlier messages of the conversation, in the form and with the limits of `conversation_history` in [Chat with Recording](#chat-with-recording).
 - `mode`: `rag`, `agent` (`403 feature_disabled` when the agent is off) or `auto` (the agent when it is on).
 - `scope`: `own`, `shared` or `all`, as on [List Recordings](#list-recordings).
-- `stream: true` returns the server-sent events of the web app's Inquire (`delta`, `status`, `agent_step`, `agent_summary`, `error`).
+- `stream: true` returns the server-sent events of the web app's Inquire (`delta`, `status`, `agent_step`, `agent_summary`, `error`, and `search_mode` when the search ran as a keyword search).
 
 **Response** (`stream: false`):
 
@@ -1683,6 +1795,8 @@ Answers a question from the recordings you can read, with Inquire's search (and 
 ```
 
 Every citation names a recording you can read. The question and the matching transcript passages go to the instance's chat model.
+
+When the embedding provider is unavailable, the search is a keyword search. The response then has `"search_mode": "keyword"` and a `degraded_reason`, such as `embedding_api_unavailable`; with `stream: true`, one event carries the same two fields. Both fields are absent after a semantic search.
 
 **Rendering the answer.** `answer`, and the `delta` events of `stream: true`, are the model's text as it wrote it: Markdown, which may contain raw HTML. The HTML can come from the question, from a transcript or from the model itself, for example `<img src=x onerror=...>`. Speakr does not escape or sanitize this text, because escaping would break the Markdown and the examples in code blocks. Treat it as untrusted input:
 
@@ -1791,7 +1905,7 @@ PATCH /api/v1/recordings/batch
 }
 ```
 
-Supported `updates` fields: `is_inbox`, `is_highlighted`, `add_tag_ids`, `remove_tag_ids`, and `folder_id` (move all selected recordings into that folder, or `null` to remove them from their folders; you must have access to the target folder, and folders must be enabled). A `403` is returned if you lack access to the target folder, and `404` if it does not exist. On a recording shared with you, `is_inbox` and `is_highlighted` set your own values, as in the single update.
+Supported `updates` fields: `is_inbox`, `is_highlighted`, `is_archived`, `add_tag_ids` (the same rules as adding tags to one recording, including the shares a group tag makes), `remove_tag_ids` (the same rules as removing a tag from one recording), and `folder_id` (move all selected recordings into that folder, or `null` to remove them from their folders; you must have access to the target folder, and moving into a folder requires folders to be enabled; `null` also works while they are off). A `403` is returned if you lack access to the target folder, and `404` if it does not exist. On a recording shared with you, `is_inbox`, `is_highlighted` and `is_archived` set your own values, as in the single update. These three fields, and tags added and removed by the tag rules, need view access to each recording; any other update needs edit access, as in the single update. `notes` is refused with `400 notes_not_batchable` before any change: notes belong to one recording, so they are set with the single update or Replace Notes.
 
 **Response:**
 
@@ -1840,6 +1954,8 @@ POST /api/v1/recordings/batch/transcribe
 }
 ```
 
+At most 50 recordings per request; a longer list gets `400 bulk_reprocess_limit` and nothing is queued. Each recording follows the rule of a single transcribe: edit access is required, and a recording that is processing or waiting to be processed is refused. A refused recording is listed in `results` with `success: false`, its `error` and its `code` (`not_found`, `permission_denied` or `recording_already_processing`). A recording that cannot be queued has its code as well, for example `reprocess_audio_not_found`.
+
 ---
 
 ## Folders
@@ -1847,7 +1963,7 @@ POST /api/v1/recordings/batch/transcribe
 Folders organize recordings into a one-to-many structure (a recording belongs to at most one folder).
 
 !!! note "Folders must be enabled"
-    The folders feature is off by default. An administrator must enable it under **System Settings → `enable_folders`**. While disabled, `GET /api/v1/folders` returns an empty list and the create/update/delete endpoints return `403 {"error": "Folders feature is not enabled"}`.
+    The folders feature is off by default. An administrator must enable it under **System Settings → `enable_folders`**. While disabled, `GET /api/v1/folders` returns an empty list and the create/update/delete endpoints return `403 {"error": "Folders feature is not enabled"}`. A recording keeps its folder while folders are disabled, but the folder's settings (summary prompt, title instructions, naming and export templates, transcription defaults) do not apply to it; they apply again when folders are enabled. Recordings can still be taken out of their folders.
 
 Folders can be personal or group-scoped. Personal folders are editable only by their owner. Group folders are visible to all members of the group but editable only by group admins. Each folder's `to_dict()` includes a `can_edit` flag indicating whether the calling user may modify it.
 
@@ -1934,16 +2050,16 @@ POST /api/v1/folders
 }
 ```
 
-Only `name` is required. Set `group_id` to create a group folder (you must be an admin of that group). Set `parent_id` to create a child folder; the parent must belong to the same user or group. Use `retention_days: -1` to mark the folder as protected from auto-deletion (only effective when auto-deletion is enabled at the server). Returns the created folder with `201`.
+Only `name` is required. Set `group_id` to create a group folder (you must be an admin of that group). Set `parent_id` to create a child folder; the parent must belong to the same user or group. Use `retention_days: -1` to mark the folder as protected from auto-deletion: its recordings are never deleted by retention, also while folders are turned off. Any other `retention_days` value is stored but not applied yet; auto-deletion uses the global period and tag periods only. Returns the created folder with `201`.
 
 ### Update Folder
 
 ```http
 PATCH /api/v1/folders/{id}
 PUT   /api/v1/folders/{id}
+```
 
 **Scope:** `write`
-```
 
 Accepts the same fields as create, plus `auto_share_on_apply` and `share_with_group_lead` for a group folder; all are optional. A folder cannot be moved beneath itself or a descendant, and a folder with child folders cannot change its group. Only the folder owner (personal) or a group admin (group folder) may update. `group_id` moves the folder to a group, or makes it personal again with `null`; only an admin of the new group can set it, with edit access to every recording in the folder that belongs to another user. After a change of `group_id`, `auto_share_on_apply` or `share_with_group_lead`, the recordings in the folder are shared as the new values say, and access the folder no longer gives ends; manual shares and access through a group tag stay. A change that creates shares requires the `share` scope. Returns the updated folder.
 
@@ -2004,6 +2120,33 @@ Returns the active transcription connector, the optional fields it accepts, the 
 `connector` may be `null` when the legacy transcription architecture is in use. The `capabilities` flags indicate which optional request fields (`hotwords`, `initial_prompt`, speaker-count controls) the active connector honors; connectors that do not support a field drop it silently.
 
 ---
+
+## User Settings
+
+### Toggle Auto-Summarization
+
+```http
+PUT /api/v1/settings/auto-summarization
+```
+
+**Scope:** `account`
+
+Enables or disables automatic summarization for the current user. The body
+requires a boolean `enabled` value.
+
+**Request Body:**
+
+```json
+{"enabled": false}
+```
+
+**Response:**
+
+```json
+{"success": true, "auto_summarization": false}
+```
+
+A missing `enabled`, or a value that is not a boolean flag, answers `400`.
 
 ## Webhooks
 
@@ -2073,6 +2216,8 @@ GET /api/v1/webhooks
     "recording.events.extracted",
     "recording.updated",
     "recording.deleted",
+    "recording.share.created",
+    "recording.share.revoked",
     "webhook.test"
   ],
   "max_per_user": 10

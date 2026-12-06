@@ -13,10 +13,12 @@ lists.
 from sqlalchemy import case, func
 from sqlalchemy.orm import defer, joinedload, selectinload, with_expression
 
+from src.services.recording_access import is_owner, shares_of
 from src.database import db
 from src.models import (
     Folder, GroupMembership, InternalShare, Recording, RecordingTag, Share, SharedRecordingState, Tag, User,
 )
+from src.models.recording import copy_span_fields, resolved_span
 
 # Long columns the list payload never reads. Nothing on the list path may
 # touch them: a deferred column read later costs one query per row.
@@ -123,15 +125,11 @@ class RecordingListBatch:
     def __init__(self, recordings, viewer, share_map=None, duplicates=True):
         self.viewer = viewer
         ids = [r.id for r in recordings]
-        foreign = [r for r in recordings if r.user_id != viewer.id]
+        foreign = [r for r in recordings if not is_owner(r, viewer)]
         foreign_ids = [r.id for r in foreign]
 
         if share_map is None:
-            share_map = {}
-            if foreign_ids:
-                share_map = {s.recording_id: s for s in InternalShare.query.filter(
-                    InternalShare.recording_id.in_(foreign_ids),
-                    InternalShare.shared_with_user_id == viewer.id)}
+            share_map = shares_of(viewer, foreign_ids)
         self.share_map = share_map
 
         self.shared_with_counts = _counts(InternalShare.recording_id, ids)
@@ -149,6 +147,9 @@ class RecordingListBatch:
 
         member_group_ids = group_ids_of(viewer, recordings)
         self._visible = {r.id: r.get_visible_tags(viewer, member_group_ids) for r in recordings}
+        # What the page shows: on the viewer's own recordings, also the group
+        # tags of groups the viewer is not in (Recording.get_display_tags)
+        self._display = {r.id: r.get_display_tags(viewer, member_group_ids) for r in recordings}
 
         self.tag_counts = _counts(RecordingTag.tag_id,
                                   sorted({t.id for tags in self._visible.values() for t in tags}))
@@ -162,14 +163,15 @@ class RecordingListBatch:
         if not pairs:
             return {}
         rows = db.session.query(Recording.id, Recording.title, Recording.created_at, Recording.user_id,
-                                Recording.file_hash).filter(
+                                Recording.file_hash, Recording.upload_trim_start, Recording.upload_trim_end,
+                                Recording.audio_duration_seconds).filter(
             Recording.user_id.in_(sorted({u for u, _ in pairs})),
             Recording.file_hash.in_(sorted({h for _, h in pairs})),
         ).order_by(Recording.created_at, Recording.id)
         copies = {}
-        for rid, title, created_at, user_id, file_hash in rows:
+        for rid, title, created_at, user_id, file_hash, start, end, duration in rows:
             if (user_id, file_hash) in pairs:
-                copies.setdefault((user_id, file_hash), []).append((rid, title, created_at))
+                copies.setdefault((user_id, file_hash), []).append((rid, title, created_at, start, end, duration))
         return copies
 
     def duplicate_info(self, recording):
@@ -179,6 +181,7 @@ class RecordingListBatch:
         dupes = self._duplicates.get((recording.user_id, recording.file_hash), [])
         if len(dupes) <= 1:
             return None
+        own_span = resolved_span(recording.upload_trim_start, recording.upload_trim_end)
         return {
             'total_copies': len(dupes),
             'copies': [
@@ -187,13 +190,18 @@ class RecordingListBatch:
                     'title': title or f'#{rid}',
                     'created_at': created_at.isoformat() if created_at else None,
                     'is_self': rid == recording.id,
+                    **copy_span_fields(start, end, duration),
+                    'is_same_span': rid == recording.id or resolved_span(start, end) == own_span,
                 }
-                for rid, title, created_at in dupes
+                for rid, title, created_at, start, end, duration in dupes
             ],
         }
 
     def visible_tags(self, recording):
         return self._visible[recording.id]
+
+    def display_tags(self, recording):
+        return self._display[recording.id]
 
     def tag_dict(self, tag):
         return tag.to_dict(recording_count=self.tag_counts.get(tag.id, 0))
@@ -203,21 +211,21 @@ class RecordingListBatch:
 
     def user_status(self, recording):
         """get_user_recording_status for the viewer: (is_inbox, is_highlighted)."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return (recording.is_inbox, recording.is_highlighted)
         state = self.states.get(recording.id)
         return (state.is_inbox, state.is_highlighted) if state else (True, False)
 
     def user_notes(self, recording):
         """Recording.get_user_notes for the viewer."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return recording.notes
         state = self.states.get(recording.id)
         return state.personal_notes if state else None
 
     def user_archived(self, recording):
         """get_user_archived for the viewer."""
-        if recording.user_id == self.viewer.id:
+        if is_owner(recording, self.viewer):
             return bool(recording.is_archived)
         state = self.states.get(recording.id)
         return bool(state and state.is_archived)

@@ -621,7 +621,7 @@ def _convert(staged, outcome, keep_start=None, keep_end=None):
     convert = MagicMock(side_effect=outcome) if isinstance(outcome, Exception) else MagicMock(return_value=outcome)
     specs = object()
     with patch("src.services.recording_ingestion.convert_if_needed", convert), \
-            patch("src.api.recordings.USE_ASR_ENDPOINT", True):
+            patch("src.services.transcription.registry.asr_endpoint_in_use", return_value=True):
         converted = convert_upload_in_request(
             staged, original_filename="talk.m4a", codec_info=AUDIO,
             needs_chunking_for_processing=False, connector_specs=specs,
@@ -700,6 +700,8 @@ def test_post_extraction_size_guard_lets_the_rest_through(staged):
 def tagworld(owner):
     """The owner, another user, a group the owner is in and one the owner is not in."""
     with app.app_context():
+        from src.models import SystemSetting
+        SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
         s = uuid.uuid4().hex[:8]
         other = User(username=f"ing3o_{s}", email=f"ing3o_{s}@local.test", password="x")
         member_of = Group(name=f"ing3g_{s}")
@@ -895,12 +897,13 @@ def test_store_recording_runs_prepare_after_the_flush_and_before_storage(owner, 
 
 
 def test_store_recording_adds_tags_in_order_and_the_folder(tagworld, staged):
+    from src.services.folder_assign import assign_folder
     w = tagworld
     with app.app_context():
         tags = [db.session.get(Tag, w.own_tag2), db.session.get(Tag, w.group_tag)]
         folder = db.session.get(Folder, w.own_folder)
         with patch("src.services.storage_quota.reserve_room"), \
-                patch("src.api.folders.apply_group_folder_shares") as shares, \
+                patch("src.services.folder_assign.assign_folder", wraps=assign_folder) as shares, \
                 patch.object(app.logger, "info") as info:
             stored = _store(w.owner, staged, _Storage(), selected_tags=tags, selected_folder=folder,
                             user_title="Board meeting")
@@ -921,7 +924,7 @@ def test_store_recording_adds_tags_in_order_and_the_folder(tagworld, staged):
 def test_store_recording_without_a_folder_shares_nothing(owner, staged):
     with app.app_context():
         with patch("src.services.storage_quota.reserve_room"), \
-                patch("src.api.folders.apply_group_folder_shares") as shares:
+                patch("src.services.folder_assign.assign_folder") as shares:
             _store(owner, staged, _Storage())
         shares.assert_not_called()
 
@@ -1096,7 +1099,8 @@ def test_facade_hands_every_argument_to_ingest():
     from src.api import recordings
     args = dict(owner=object(), uploaded_file=object(), form={"a": "b"}, original_filename="x.wav",
                 processing_source="api_v1", success_status=201, reuse_duplicate=True,
-                prepare=object(), on_conflict=object(), source=object(), enforce_upload_limits=False)
+                prepare=object(), on_conflict=object(), source=object(), enforce_upload_limits=False,
+                existing_recording=object(), recorded_in_app=True)
     with patch("src.api.recordings.ingest", return_value=("answer", 299)) as run:
         assert recordings.ingest_uploaded_recording(**args) == ("answer", 299)
         run.assert_called_once_with(**args)
@@ -1105,7 +1109,8 @@ def test_facade_hands_every_argument_to_ingest():
         run.assert_called_once_with(owner=args["owner"], uploaded_file=None, form={},
                                     original_filename=None, processing_source="upload",
                                     success_status=202, reuse_duplicate=False, prepare=None,
-                                    on_conflict=None, source=None, enforce_upload_limits=True)
+                                    on_conflict=None, source=None, enforce_upload_limits=True,
+                                    existing_recording=None, recorded_in_app=None)
 
 
 def _ingest_upload(tmp_path, filename="talk.wav", **kwargs):
@@ -1260,9 +1265,20 @@ def test_a_failed_commit_removes_the_stored_object(tagworld, staged):
     with app.app_context():
         tag = db.session.get(Tag, w.own_tag)
         storage = _DeletingStorage()
-        with patch("src.services.storage_quota.reserve_room"), pytest.raises(IntegrityError):
-            # store_recording expects distinct tags; a repeat breaks the commit.
-            _store(w.owner, staged, storage, selected_tags=[tag, tag])
+        from src.models import RecordingTag
+        from src.services import tag_apply
+
+        def attach_twice(recording, tags, **kwargs):
+            # attach_tags keeps a repeated tag once; a second row for the
+            # same tag, added behind its back, breaks the commit.
+            added = tag_apply.attach_tags(recording, tags, **kwargs)
+            db.session.add(RecordingTag(recording_id=recording.id, tag_id=tags[0].id, order=99))
+            return added
+
+        with patch("src.services.storage_quota.reserve_room"), \
+                patch("src.services.recording_ingestion.attach_tags", attach_twice), \
+                pytest.raises(IntegrityError):
+            _store(w.owner, staged, storage, selected_tags=[tag])
         db.session.rollback()
         uploaded = [c for c in storage.calls if c[0] == "upload"]
         assert len(uploaded) == 1

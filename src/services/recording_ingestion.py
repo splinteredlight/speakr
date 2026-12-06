@@ -73,12 +73,15 @@ from werkzeug.utils import secure_filename
 
 from src.database import db
 from src.models import (
-    Folder, GroupMembership, ProcessingJob, Recording, RecordingTag, SystemSetting, Tag,
+    Folder, GroupMembership, ProcessingJob, Recording, SystemSetting, Tag,
 )
+from src.models.recording_status import WAITING_STATUSES
+from src.services.recording_create import announce_created, new_recording, fill_recording
+from src.services.tag_apply import attach_tags, tag_use_error
 from src.services.job_queue import CONVERT_WORKERS, job_queue
 from src.services.transcription_defaults import resolve_transcription_params
 from src.utils.audio_conversion import convert_if_needed
-from src.utils.dates import to_utc_naive
+from src.utils.dates import MeetingDateError, parse_meeting_date, to_utc_naive
 from src.utils.log_filters import loggable_error, loggable_locator, loggable_path
 from src.utils.ffmpeg_utils import FFmpegError, FFmpegNotFoundError, FFmpegTimeoutError
 from src.utils.ffprobe import (
@@ -87,8 +90,7 @@ from src.utils.ffprobe import (
 )
 from src.utils.filenames import shorten_filename
 from src.utils.localization import api_error, format_number, translate
-from src.utils.mime import guess_media_type, served_media_mime
-from src.utils.titles import resolve_upload_title, upload_title_source
+from src.utils.mime import stored_media_mime
 
 
 # Extensions taken as video before (or without) a probe: the size limit
@@ -152,15 +154,11 @@ def lookup_duplicate(*, owner, filepath, form, processing_source, original_filen
                 original_filename=original_filename,
                 notes=form.get('notes'),
             )
-            replay_meeting_date = None
-            raw_meeting_date = form.get('meeting_date')
-            if raw_meeting_date:
-                try:
-                    replay_meeting_date = to_utc_naive(
-                        datetime.fromisoformat(raw_meeting_date.replace('Z', '+00:00'))
-                    )
-                except (ValueError, TypeError):
-                    pass
+            # Read as the upload below stores it (src/utils/dates.py).
+            try:
+                replay_meeting_date = parse_meeting_date(form.get('meeting_date'))
+            except MeetingDateError:
+                replay_meeting_date = None
             if replay_meeting_date is not None:
                 duplicate_query = duplicate_query.filter_by(meeting_date=replay_meeting_date)
             else:
@@ -196,6 +194,26 @@ def hash_received_file(filepath):
         return None
 
 
+def upload_recorded_in_app(owner, form):
+    """Whether this upload proves an in-app recording, using up its session.
+
+    A recording made in the browser was checked against the storage quota
+    when it started, so its upload is accepted whatever its size. Only a
+    signed-in browser can say so, never an API token, and only with the
+    recorder session opened at the start. This is the single decision,
+    evaluated where the request's authentication is available: a job that
+    ingests the file later cannot tell a session request from a token one
+    (``current_api_token`` is None outside a request), so the request hands
+    the answer down instead of recomputing it.
+    """
+    from src.services.storage_quota import recorder_session_reserves
+    from src.utils.token_auth import current_api_token
+    form = form or {}
+    return (str(form.get('from_recorder', '')).lower() == 'true'
+            and current_api_token() is None
+            and recorder_session_reserves(owner, form.get('recording_session_id'), use=True))
+
+
 def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_status):
     """Answer a retried upload with the recording it already created.
 
@@ -213,7 +231,7 @@ def handle_duplicate_replay(existing, *, owner, filepath, file_hash, success_sta
         ProcessingJob.recording_id == existing.id,
         ProcessingJob.job_type.in_(('transcribe', 'convert')),
     ).first()
-    if existing.status in ('PENDING', 'QUEUED') and existing_job is None:
+    if existing.status in WAITING_STATUSES and existing_job is None:
         # Resolve from the existing recording (tags/folder aware), not
         # just the owner: equivalent for ASR-sourced recordings today,
         # but robust if another caller ever reuses this recovery path.
@@ -608,7 +626,7 @@ def has_video_after_failed_probe(*, codec_info, probe_error, has_video, original
                 has_video = True
                 current_app.logger.info(
                     f"Probe failed but file extension '{file_ext}' indicates video — "
-                    f"treating as video for {'VIDEO_PASSTHROUGH_ASR' if _self.VIDEO_PASSTHROUGH_ASR else 'VIDEO_RETENTION'}"
+                    f"treating as video for {system_settings.setting('video_passthrough_asr' if _self.VIDEO_PASSTHROUGH_ASR else 'video_retention').env}"
                 )
     return has_video
 
@@ -716,8 +734,8 @@ def convert_upload_in_request(filepath, *, original_filename, codec_info,
     cannot decode the file, the staging copy is removed and error_response
     holds the answer (500, 500 or 400) for the caller to return.
     """
-    # Read from src.api.recordings at call time: its routes use it too.
-    from src.api.recordings import USE_ASR_ENDPOINT
+    # The active connector decides, not the deprecated USE_ASR_ENDPOINT flag (#754).
+    from src.services.transcription.registry import asr_endpoint_in_use
 
     # Use shared conversion utility - handles ALL conversion needs (codec conversion + compression)
     try:
@@ -726,7 +744,7 @@ def convert_upload_in_request(filepath, *, original_filename, codec_info,
             original_filename=original_filename,
             codec_info=codec_info,
             needs_chunking=needs_chunking_for_processing,
-            is_asr_endpoint=USE_ASR_ENDPOINT,
+            is_asr_endpoint=asr_endpoint_in_use(),
             delete_original=True,
             connector_specs=connector_specs,  # Pass connector specs for codec restrictions
             keep_start=keep_start,
@@ -824,35 +842,6 @@ def _round_to_quarter_hour(dt):
     return rounded
 
 
-def _merge_tag_default_participants(recording, tag):
-    """Merge a tag's default participants into a recording's participants list.
-
-    Append + dedupe (case-insensitive), order-preserving; never removes existing
-    names. Respects the Recording.participants String(500) column cap. Mutates
-    recording.participants in place; the caller is responsible for committing.
-    No-op when the tag has no default_participants. Calling this once per tag
-    accumulates and dedupes across multiple tags, because each call reads the
-    recording's current participants.
-    """
-    if not tag.default_participants:
-        return
-    existing = [p.strip() for p in (recording.participants or '').split(',') if p.strip()]
-    seen = {p.lower() for p in existing}
-    for name in (n.strip() for n in tag.default_participants.split(',')):
-        if not name or name.lower() in seen:
-            continue
-        # Respect the Recording.participants String(500) column cap
-        if len(', '.join(existing + [name])) > 500:
-            current_app.logger.warning(
-                f"Recording {recording.id}: skipping default participant '{name}' from "
-                f"tag '{tag.name}' (would exceed the 500-char participants limit)"
-            )
-            break
-        existing.append(name)
-        seen.add(name.lower())
-    recording.participants = ', '.join(existing)
-
-
 def select_tags_and_folder(*, form, owner):
     """Read the upload's tags and folder from the form, keeping those owner may use.
 
@@ -874,8 +863,9 @@ def select_tags_and_folder(*, form, owner):
         # Check if tag belongs to user OR is a group tag where user is a member
         tag = Tag.query.filter_by(id=tag_id).first()
         if tag and tag.id not in seen_tag_ids:
-            # Allow tag if it's user's own tag OR it's a group tag where user is a member
-            if tag.user_id == owner.id or (tag.group_id and GroupMembership.query.filter_by(group_id=tag.group_id, user_id=owner.id).first()):
+            # The owner's personal tag or a tag of the owner's group
+            # (src/services/tag_apply.py)
+            if not tag_use_error(owner.id, tag):
                 selected_tags.append(tag)
                 seen_tag_ids.add(tag.id)
         tag_index += 1
@@ -886,7 +876,7 @@ def select_tags_and_folder(*, form, owner):
         if single_tag_id:
             # Check if tag belongs to user OR is a group tag where user is a member
             tag = Tag.query.filter_by(id=single_tag_id).first()
-            if tag and (tag.user_id == owner.id or (tag.group_id and GroupMembership.query.filter_by(group_id=tag.group_id, user_id=owner.id).first())):
+            if tag and not tag_use_error(owner.id, tag):
                 selected_tags.append(tag)
 
     # Get folder_id if provided
@@ -894,10 +884,10 @@ def select_tags_and_folder(*, form, owner):
     folder_id = form.get('folder_id')
     if folder_id:
         folder = Folder.query.filter_by(id=folder_id).first()
-        if folder:
-            # Allow folder if it's user's own folder OR it's a group folder where user is a member
-            if folder.user_id == owner.id or (folder.group_id and GroupMembership.query.filter_by(group_id=folder.group_id, user_id=owner.id).first()):
-                selected_folder = folder
+        # The rule of every move into a folder, for the owner's own recording
+        from src.services.folder_assign import placement_error
+        if folder and not placement_error(owner.id, folder, owner, 'folder_access_denied'):
+            selected_folder = folder
     return TagFolderSelection(selected_tags, selected_folder)
 
 
@@ -929,7 +919,7 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
                     user_title, final_file_size, meeting_date, mime_type, audio_duration_seconds,
                     notes, selected_folder, selected_tags, processing_source, file_hash,
                     prompt_variables, effective_audio_only, prepare,
-                    upload_trim_start=None, upload_trim_end=None):
+                    upload_trim_start=None, upload_trim_end=None, existing_recording=None):
     """Create the recording, store the staged file and commit both.
 
     Unless the upload was recorded in this browser, the owner's quota is
@@ -939,6 +929,13 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
     the tags and folder shares are added before the one commit. An
     IntegrityError from the commit propagates to the caller's handler
     (:func:`handle_unique_conflict`).
+
+    ``existing_recording`` fills a placeholder row instead of creating one.
+    A deferred ingest (a sliced upload answered before its file is read)
+    needs a recording id in the response, so it creates the row up front and
+    this step fills it in with exactly the fields a single-shot upload would
+    have written. Duplicate detection, the quota reservation, tags, folder
+    shares and the commit are the same either way.
     """
     from src.services.storage_quota import StorageQuotaExceeded
 
@@ -955,20 +952,16 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
             _discard_staging(filepath)
             return StoredRecording(None, quota_error.response())
 
-    recording = Recording(
-        audio_path=None,
-        original_filename=original_filename,
-        title=resolve_upload_title(user_title, original_filename),
-        title_source=upload_title_source(user_title),
-        file_size=final_file_size,
+    # PENDING until enqueue_ingestion_jobs queues its first job.
+    fields = dict(
         status='PENDING',
+        original_filename=original_filename,
+        title=user_title,
+        file_size=final_file_size,
         meeting_date=meeting_date,
-        user_id=owner.id,
         mime_type=mime_type,
         audio_duration_seconds=audio_duration_seconds,
         notes=notes,
-        folder_id=selected_folder.id if selected_folder else None,
-        processing_source=processing_source,
         file_hash=file_hash,
         upload_trim_start=upload_trim_start,
         upload_trim_end=upload_trim_end,
@@ -979,7 +972,17 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
         # the user explicitly toggled it or when VIDEO_RETENTION is off.
         keep_audio_only=effective_audio_only,
     )
-    db.session.add(recording)
+    if existing_recording is None:
+        recording = new_recording(owner.id, source=processing_source, **fields)
+    else:
+        # A deferred sliced upload fills the placeholder its request created
+        # with new_recording; the title rule is the factory's.
+        recording = existing_recording
+        fill_recording(recording, **{k: v for k, v in fields.items() if k != 'status'})
+    if selected_folder:
+        # The folder and its shares (#515)
+        from src.services.folder_assign import assign_folder
+        assign_folder(recording, selected_folder)
     db.session.flush()  # Assign recording.id without committing transaction yet
     if prepare is not None:
         prepare(recording)
@@ -1001,21 +1004,10 @@ def store_recording(*, owner, storage, filepath, now, recorded_in_app, original_
                             f"as {loggable_locator(stored_object.locator)}")
 
     try:
-        # Add tags to recording if selected (preserve order)
-        for order, tag in enumerate(selected_tags, 1):
-            new_association = RecordingTag(
-                recording_id=recording.id,
-                tag_id=tag.id,
-                order=order,
-                added_at=datetime.utcnow()
-            )
-            db.session.add(new_association)
-            # Auto-add each tag's default participants (accumulates + dedupes across tags)
-            _merge_tag_default_participants(recording, tag)
-
-        if selected_folder:
-            from src.api.folders import apply_group_folder_shares
-            apply_group_folder_shares(recording, selected_folder)
+        # Add tags to recording if selected (preserve order). The recording
+        # is not completed yet: a group tag shares it when processing
+        # completes (src/tasks/processing.py).
+        attach_tags(recording, selected_tags)
 
         db.session.commit()
     except Exception:
@@ -1139,8 +1131,7 @@ def enqueue_ingestion_jobs(recording, *, owner, resolved_params, conversion_defe
     # Webhook event (#275). Fan-out happens off-request via the
     # dispatcher; this call only enqueues a delivery row per matching
     # subscription, so it is cheap and safe inside the request path.
-    from src.services.webhook_dispatch import emit_recording_created
-    emit_recording_created(recording)
+    announce_created(recording)
 
 
 def ingest(
@@ -1156,15 +1147,19 @@ def ingest(
     on_conflict=None,
     source=None,
     enforce_upload_limits=True,
+    existing_recording=None,
+    recorded_in_app=None,
 ):
     """Run an upload through every step above; ``ingest_uploaded_recording`` is its facade.
 
     Takes the facade's arguments and returns its answer (see its docstring).
-    The outer error handling stays here, around every step: a
-    RequestEntityTooLarge is answered with the limit that fired, an
-    IntegrityError by :func:`handle_unique_conflict`, and any other error
-    with the 500 unexpected_error_upload answer, each after removing the
-    staging copy in ``filepath``.
+    ``existing_recording`` fills that placeholder row instead of creating
+    one, and ``recorded_in_app`` carries the quota exemption decided by the
+    request that answered before the ingest. The outer error handling stays
+    here, around every step: a RequestEntityTooLarge is answered with the
+    limit that fired, an IntegrityError by :func:`handle_unique_conflict`,
+    and any other error with the 500 unexpected_error_upload answer, each
+    after removing the staging copy in ``filepath``.
     """
     # Read from src.api.recordings at call time: its routes use USE_ASR_ENDPOINT
     # and get_storage_service too, init sets chunking_service, and the join
@@ -1198,6 +1193,12 @@ def ingest(
                 response_data = already.to_dict(viewer_user=owner)
                 response_data['idempotent_replay'] = True
                 return jsonify(response_data), success_status
+            if existing_recording is not None:
+                # A join part has no recording of its own until the group is
+                # complete, so it cannot fill a placeholder created up front.
+                # The sliced-upload endpoint keeps join parts on its
+                # synchronous path for this reason.
+                raise ValueError('a join part cannot fill an existing recording')
 
         # A retry of an upload whose answer was lost gets the recording the
         # first request stored (#626): nothing is staged, stored or queued.
@@ -1245,13 +1246,17 @@ def ingest(
         enforce_size_policy(size_policy, enforce_upload_limits=enforce_upload_limits)
 
         # Storage quota (#413). A recording made in this browser was checked
-        # when it started and is not refused at the end, so it is never lost;
-        # only a signed-in browser can say so, never an API token.
-        from src.services.storage_quota import check_room, StorageQuotaExceeded
-        from src.utils.token_auth import current_api_token
-        recorded_in_app = (str(form.get('from_recorder', '')).lower() == 'true'
-                           and current_api_token() is None)
+        # when it started and is not refused at the end, so it is never lost.
+        # Only a signed-in browser can say so, never an API token, and only
+        # with the recorder session opened at the start, which this upload
+        # uses up. Without one the upload gets the normal check. A
+        # deferred ingest receives the answer the request already worked out,
+        # because outside that request the token check and the session use
+        # cannot be repeated as they were.
+        if recorded_in_app is None:
+            recorded_in_app = upload_recorded_in_app(owner, form)
         if not recorded_in_app:
+            from src.services.storage_quota import check_room, StorageQuotaExceeded
             try:
                 check_room(owner, original_file_size)
             except StorageQuotaExceeded as quota_error:
@@ -1294,6 +1299,7 @@ def ingest(
 
         upload_probe = probe_upload(filepath=filepath, original_filename=original_filename)
         codec_info = upload_probe.codec_info
+        probed_filepath = filepath
         probe_error = upload_probe.probe_error
         has_video = upload_probe.has_video
 
@@ -1440,28 +1446,16 @@ def ingest(
 
         # (file_hash and duplicate_warning already computed above, before conversion)
 
-        # Determine MIME type of the final file
-        mime_type = guess_media_type(filepath)
-
-        # For a retained-video file, derive the MIME from the file's ACTUAL
-        # container via the shared probe-driven resolver (the same one the
-        # processing task uses) rather than the extension guess, which
-        # mislabels ambiguous containers — notably '.webm', registered as
-        # audio/webm in app.py — and would hide the video player in the UI.
-        # We already have codec_info from the probe above, so no second probe.
-        if keep_video_for_this_upload:
-            from src.utils.mime import resolve_media_mime
-            corrected = resolve_media_mime(filepath, codec_info=codec_info, has_video=True)
-            if corrected != mime_type:
-                current_app.logger.info(f"Resolved video mime {mime_type!r} -> {corrected!r} from container for {loggable_path(filepath)}")
-            mime_type = corrected
-
-        # The extension is the uploader's choice: an audio file named .html
-        # was stored as text/html (#438). A guess that is not audio or video
-        # is replaced by the type of the contents.
-        if not (mime_type or '').startswith(('audio/', 'video/')):
-            from src.utils.mime import resolve_media_mime
-            mime_type = served_media_mime(resolve_media_mime(filepath, codec_info=codec_info))
+        # The MIME type of the final file comes from its contents, through
+        # the probe-driven resolver the processing task and the stitch use
+        # (#759). The extension is the uploader's choice: an MP3 named .flac
+        # is audio/mpeg, an audio-only MP4 audio/mp4, and an audio file named
+        # .html is not text/html (#438). The extension counts only when the
+        # probe fails. A retained video stays a video. The upload probe
+        # describes the file only while no cut or conversion replaced it.
+        mime_probe = codec_info if filepath == probed_filepath else None
+        mime_type = stored_media_mime(filepath, codec_info=mime_probe,
+                                      has_video=True if keep_video_for_this_upload else None)
 
         current_app.logger.info(f"Final MIME type: {mime_type} for file {loggable_path(filepath)}")
 
@@ -1502,7 +1496,11 @@ def ingest(
         # the title of this very recording already uses it. Only for the
         # uploader's own recordings, never for an owner uploaded on behalf of.
         client_timezone = form.get('client_timezone')
-        if client_timezone and current_user.is_authenticated and owner.id == current_user.id:
+        # A deferred ingest runs in a job, without the request that carried
+        # this form, so there is no current user to compare against.
+        from flask import has_request_context
+        if (client_timezone and has_request_context()
+                and current_user.is_authenticated and owner.id == current_user.id):
             from src.utils.timezones import record_browser_timezone
             if record_browser_timezone(owner, client_timezone):
                 db.session.commit()
@@ -1583,16 +1581,16 @@ def ingest(
         # those are not shifted.
         meeting_date_marks_end = False
 
-        # First try user-provided meeting_date (ISO 8601 format)
-        if user_meeting_date:
-            try:
-                parsed = datetime.fromisoformat(user_meeting_date.replace('Z', '+00:00'))
-                # meeting_date is stored as naive UTC: convert zone-aware input
-                # to UTC before stripping the timezone
-                meeting_date = to_utc_naive(parsed)
+        # First try the user-provided meeting_date, read as on every path
+        # (src/utils/dates.py). The API v1 upload refuses a value that is
+        # not a date before this point; here it falls through to the
+        # file's dates.
+        try:
+            meeting_date = parse_meeting_date(user_meeting_date)
+            if meeting_date:
                 current_app.logger.info(f"Using user-provided meeting_date: {meeting_date}")
-            except (ValueError, TypeError) as e:
-                current_app.logger.warning(f"Could not parse user meeting_date '{user_meeting_date}': {e}")
+        except MeetingDateError as e:
+            current_app.logger.warning(f"Could not parse user meeting_date '{user_meeting_date}': {e}")
 
         # Then try parsing a date from the filename when the user opted in
         # (#342). The pattern is explicit user intent, so it outranks the
@@ -1674,6 +1672,7 @@ def ingest(
                 mime_type=mime_type, duration=audio_duration_seconds, meeting_date=meeting_date,
                 title=user_title, notes=notes, folder=selected_folder, tags=selected_tags,
                 prompt_variables=prompt_variables, transcribe_params=resolved_params,
+                processing_source=processing_source,
                 duplicate_warning=duplicate_warning, success_status=success_status,
                 trim_start=(trim_params or {}).get('trim_start'),
                 trim_end=(trim_params or {}).get('trim_end'),
@@ -1701,6 +1700,7 @@ def ingest(
             prepare=prepare,
             upload_trim_start=(trim_params or {}).get('trim_start'),
             upload_trim_end=(trim_params or {}).get('trim_end'),
+            existing_recording=existing_recording,
         )
         if stored.error_response is not None:
             return stored.error_response
@@ -1771,9 +1771,6 @@ def ingest(
 
 
 # Hot-applied System Settings (high priority) with environment fallback.
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "VIDEO_RETENTION": ('video_retention', 'VIDEO_RETENTION', False),
-    "VIDEO_PASSTHROUGH_ASR": ('video_passthrough_asr', 'VIDEO_PASSTHROUGH_ASR', False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils import system_settings
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'VIDEO_RETENTION', 'VIDEO_PASSTHROUGH_ASR')

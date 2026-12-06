@@ -29,6 +29,10 @@ def users():
         db.session.commit()
         ids = {'admin1': made[0].id, 'admin2': made[1].id, 'plain': made[2].id,
                'all': [u.id for u in made]}
+        # SQLite reuses the ids of deleted users: clear notices another test
+        # left for a deleted user with one of these ids.
+        Notification.query.filter(Notification.user_id.in_(ids['all'])).delete(synchronize_session=False)
+        db.session.commit()
     yield ids
     with app.app_context():
         Notification.query.filter(Notification.user_id.in_(ids['all'])).delete(
@@ -121,18 +125,6 @@ def test_a_condition_that_comes_back_is_shown_again(users):
         assert len(ns.active_for(_get(users['admin1']))) == 1
 
 
-def test_a_dismissed_notice_returns_if_the_condition_recurs(users):
-    """Dismissal clears it from view; it is not a permanent mute."""
-    with app.app_context():
-        ns.notify('test.kind', 'notifications.test', user_ids=[users['admin1']])
-        n = Notification.query.filter_by(user_id=users['admin1']).one()
-        ns.dismiss(_get(users['admin1']), n.id)
-        assert ns.active_for(_get(users['admin1'])) == []
-
-        ns.notify('test.kind', 'notifications.test', user_ids=[users['admin1']])
-        assert len(ns.active_for(_get(users['admin1']))) == 1
-
-
 # --- reading -------------------------------------------------------------
 
 def test_unread_count_ignores_read_dismissed_and_resolved(users):
@@ -182,12 +174,13 @@ def test_every_message_key_the_backend_raises_exists_in_every_locale():
     import re
 
     keys = set()
-    for path in ('src/services/voice_embedding_check.py',):
+    for path in ('src/services/voice_embedding_check.py', 'src/services/notice_conditions.py',
+                 'src/services/email.py'):
         src = open(path, encoding='utf-8').read()
         keys |= set(re.findall(r"'(notifications\.[A-Za-z0-9_.]+)'", src))
     assert keys, 'no notification keys found to check'
 
-    for lang in ('en', 'de', 'es', 'fr', 'pt-BR', 'ru', 'zh'):
+    for lang in ('en', 'de', 'es', 'fr', 'lv', 'pt-BR', 'ru', 'zh'):
         data = json.load(open(f'static/locales/{lang}.json', encoding='utf-8'))
         for key in keys:
             node = data

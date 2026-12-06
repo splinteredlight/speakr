@@ -58,6 +58,7 @@ def _calls(markup):
 # right panel. Left out: what only arranges the desktop page.
 DESKTOP_ONLY = {
     'toggleHintsPopover',        # hints are rows of the Info sheet on a phone
+    'toggleMetaMorePopover',     # the hidden file facts are rows of the Info sheet on a phone
     'downloadWithDefaultTemplate', 'showTemplateSelector',  # the phone asks for the template in downloadTranscript
     'closest', 'removeAttribute',  # DOM calls of the overflow menu
     'toggleEditTitle',           # Rename calls it through phoneRename (checked below)
@@ -205,7 +206,7 @@ def test_an_incognito_recording_has_no_download_control():
         assert INCOGNITO_GATE in _element_with(phone, needle), needle
     sheets = _read(PHONE_DIR, 'recording-sheets.html')
     audio = sheets[:sheets.index('data-phone-action="download-audio"')]
-    assert '<template v-if="!selectedRecording.incognito">' in audio[audio.rindex('<div v-if="(!selectedRecording.is_shared'):] \
+    assert '<template v-if="!selectedRecording.incognito">' in audio[audio.rindex('<div v-if="canShareRecording(selectedRecording)'):] \
         or INCOGNITO_GATE in audio[audio.rindex('<template'):]
     # copy stays
     for call in ('copySummary', 'copyNotes', 'copyTranscription'):

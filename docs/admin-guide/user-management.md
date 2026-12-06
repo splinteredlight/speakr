@@ -73,7 +73,7 @@ Limit how much audio and video each user keeps on the server. Set **Storage quot
 **When the quota is reached**:
 
 - **Uploads** from the browser, the API, the share target, the ASR Voice Recorder app and sliced uploads are refused when the file would exceed the quota. The user sees how much is used and how large the file is. The API response is `507` with the code `storage_quota_exceeded`.
-- **Recordings made in the app** cannot be started once the quota is reached. A recording already in progress is always kept, even if the quota is exceeded.
+- **Recordings made in the app** cannot be started once the quota is reached. With server-side recording (`ENABLE_SERVER_RECORDING_CHUNKS=true`, see [Recording Sessions](recording-sessions.md)), a recording already in progress is always kept, even if the quota is exceeded. This includes a recording sent as one file after its upload to the server was interrupted. Without server-side recording, and for recordings made on the offline recorder page, the finished recording is checked like an upload. If it does not fit, the browser keeps it until there is room, and the processing queue says how much space to free. It is uploaded again when the user deletes recordings, at the next start of Speakr, or with **Upload again**. It is never moved to the Downloads folder unless the user chooses **Save to Downloads**. See [Uploads When the Storage Is Full](../user-guide/recording.md#uploads-when-the-storage-is-full).
 - **The watch folder**: a file that does not fit is left in place, and the user is told once, in their notifications. The file is added on a later scan once there is room.
 - **Merging**: to keep the originals with their audio, there must be room for the merged copy. A merge in which the originals are deleted, or kept without their audio, is always allowed.
 
@@ -87,7 +87,7 @@ Users see their storage, and the quota when there is one, under **Account → Us
 
 Each user row includes action buttons that give you complete control over that account. The edit button opens a modal where you can update their username or email address. This is useful when people change names, switch email providers, or when you need to correct initial entry mistakes.
 
-The admin toggle is perhaps the most powerful single click in the interface. Promoting a user to admin grants them access to everything you can see and do. Demoting an admin back to regular user immediately revokes all their administrative capabilities. The system prevents you from removing admin rights from your own account, ensuring you can't accidentally lock yourself out.
+The admin toggle is perhaps the most powerful single click in the interface. Promoting a user to admin grants them the same administrative capabilities you have, including user management, system settings and the admin tools. It does not grant access to the recordings of other users; see [Access control](privacy.md#access-control). Demoting an admin back to regular user immediately revokes all their administrative capabilities. The system prevents you from removing admin rights from your own account, ensuring you can't accidentally lock yourself out.
 
 The delete button requires careful consideration. Removing a user is permanent and cannot be undone through the interface. All their recordings, notes, and settings will be deleted along with their account. The system asks for confirmation, but once confirmed, the removal is immediate and complete.
 

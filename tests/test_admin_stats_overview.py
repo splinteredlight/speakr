@@ -14,10 +14,9 @@ import os
 import secrets
 import sys
 from datetime import date, datetime, timedelta
+from functools import partial
 
 import pytest
-from flask import g, has_app_context
-from flask.testing import FlaskClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,12 +24,7 @@ from src.app import app, db
 from src.models import Recording, TokenUsage, TranscriptionUsage, User
 from src.services.admin_stats import build_overview
 
-
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        if has_app_context():
-            g.pop('_login_user', None)
-        return super().open(*args, **kwargs)
+from tests.support import LoginClient as _Client, login_client
 
 
 @pytest.fixture
@@ -54,11 +48,10 @@ def world():
         db.session.commit()
 
 
-def _client(uid):
-    c = _Client(app, app.response_class, use_cookies=True)
-    with c.session_transaction() as sess:
-        sess["_user_id"] = str(uid)
-    return c
+_client = partial(
+    login_client, app, client_class=_Client,
+    client_kwargs={"use_cookies": True}, fresh=False,
+)
 
 
 def _rec(uid, when, source="upload", status="COMPLETED", seconds=None, title="r"):
@@ -98,20 +91,10 @@ def test_recordings_by_day_source_and_failure(world):
     assert after["activity"]["created"] - before["activity"]["created"] == 3
     assert after["overview"]["recordings"]["previous"] - before["overview"]["recordings"]["previous"] == 1
     assert after["activity"]["failure_rate"] is not None
-    # The list holds the five latest failed recordings of the whole database,
-    # which other test files share, so the one from this test is dated after
-    # every other failed recording before the list is read.
-    with app.app_context():
-        broken = Recording.query.filter_by(user_id=world["admin"], status="FAILED").one()
-        latest = db.session.query(db.func.max(Recording.created_at)).filter(Recording.status == "FAILED").scalar()
-        broken.created_at = latest + timedelta(seconds=1)
-        db.session.commit()
-        broken_id = broken.id
-        failed_recent = build_overview(7, today)["failed_recent"]
-    # A failed recording is named by its id: no title and no file name of another user.
-    assert any(r["id"] == broken_id and r["error"] == "boom" for r in failed_recent)
-    assert all(set(r) == {"id", "username", "created_at", "error"} for r in failed_recent)
-    assert "Broken one" not in str(failed_recent)
+    # The failed recordings are no longer listed here: the Jobs tab lists the
+    # failed jobs by id, without titles (decision D3).
+    assert "failed_recent" not in after
+    assert "Broken one" not in str(after)
 
 
 def test_tokens_split_by_task_with_embeddings_apart(world):

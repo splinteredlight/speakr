@@ -28,11 +28,9 @@ class ConversionFailed(Exception):
 
 
 def _stored_mime(path, codec_info=None):
-    from src.utils.mime import guess_media_type, resolve_media_mime, served_media_mime
-    mime_type = guess_media_type(path)
-    if not (mime_type or '').startswith(('audio/', 'video/')):
-        mime_type = served_media_mime(resolve_media_mime(path, codec_info=codec_info))
-    return mime_type
+    """The type of the contents, as the upload stores it (#759)."""
+    from src.utils.mime import stored_media_mime
+    return stored_media_mime(path, codec_info=codec_info)
 
 
 def _mark_cut_applied():
@@ -90,6 +88,8 @@ def convert_uploaded_recording(recording_id, params):
     recording = db.session.get(Recording, recording_id)
     if recording is None:
         return
+    # Tells this recording from a later upload that received its id (#747).
+    loaded_created_at = recording.created_at
     storage = get_storage_service()
     old_locator = recording.audio_path
     original_filename = recording.original_filename or os.path.basename(old_locator or 'recording.bin')
@@ -107,6 +107,9 @@ def convert_uploaded_recording(recording_id, params):
         local_path = materialized.local_path
         before = os.stat(local_path)
         use_asr_endpoint = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
+        # AAC is converted for an ASR endpoint chosen by the active connector,
+        # not only by the deprecated USE_ASR_ENDPOINT flag (#754).
+        from src.services.transcription.registry import asr_endpoint_in_use
         connector_specs = None
         if USE_NEW_TRANSCRIPTION_ARCHITECTURE:
             try:
@@ -132,7 +135,7 @@ def convert_uploaded_recording(recording_id, params):
                     local_path,
                     original_filename=original_filename,
                     needs_chunking=needs_chunking,
-                    is_asr_endpoint=use_asr_endpoint,
+                    is_asr_endpoint=asr_endpoint_in_use(),
                     delete_original=False,
                     connector_specs=connector_specs,
                     keep_start=trim_start,
@@ -193,20 +196,29 @@ def convert_uploaded_recording(recording_id, params):
             if converted and os.path.exists(output_path):
                 os.remove(output_path)
 
+    from src.tasks.processing import RecordingDeletedDuringJob, _check_recording_before_commit, _recording_deleted
     recording = db.session.get(Recording, recording_id)
+    if recording is not None:
+        if new_locator:
+            recording.audio_path = new_locator
+        recording.file_size = final_size
+        recording.mime_type = mime_type
+        if duration:
+            recording.audio_duration_seconds = float(duration)
+        if real_cut:
+            _mark_cut_applied()
+        try:
+            _check_recording_before_commit(recording_id, loaded_created_at)
+        except RecordingDeletedDuringJob:
+            recording = None
     if recording is None:
-        # Deleted while the file was converted: drop the new copy as well.
+        # Deleted while the file was converted, or its id given to a new
+        # upload (#747): the new copy goes, and the row with this id is not
+        # this job's to write or to transcribe.
+        current_app.logger.info(f"Recording {recording_id} was deleted during its conversion; stopping")
         if new_locator:
             storage.delete(new_locator)
         return
-    if new_locator:
-        recording.audio_path = new_locator
-    recording.file_size = final_size
-    recording.mime_type = mime_type
-    if duration:
-        recording.audio_duration_seconds = float(duration)
-    if real_cut:
-        _mark_cut_applied()
     db.session.commit()
     if new_locator and old_locator != new_locator:
         try:
@@ -226,6 +238,9 @@ def convert_uploaded_recording(recording_id, params):
     from src.services import job_control
     job_control.current().check_cancel()
 
+    if _recording_deleted(recording_id, loaded_created_at):
+        current_app.logger.info(f"Recording {recording_id} was deleted after its conversion; no transcription is queued")
+        return
     job_queue.enqueue(
         user_id=recording.user_id,
         recording_id=recording.id,

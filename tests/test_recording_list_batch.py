@@ -56,9 +56,11 @@ _PREFIX = "lstb"
 # viewer's shares, the two share counts, per-user states, owners,
 # duplicates, group memberships, tag counts, folder counts and the
 # group-admin check. The richest page measured 17 (25 or 100 shared rows
-# with group tags, group folders and duplicates); 20 leaves room for a
-# lookup or two, while one per-row query would add at least 25.
-STATEMENT_BOUND = 20
+# with group tags, group folders and duplicates); the enable_folders
+# setting, read once per page since a recording's folder is hidden while
+# folders are off, adds one (21 on the richest page). 22 leaves room for
+# a lookup, while one per-row query would add at least 25.
+STATEMENT_BOUND = 22
 
 
 # --------------------------------------------------------------------------- #
@@ -198,6 +200,7 @@ def _legacy_rows(viewer_id, ids):
     """
     from src.app import get_user_recording_status, has_recording_access
     from src.services.recording_state import get_user_archived
+    from src.services.recording_deletion import may_delete_recordings
 
     with app.app_context():
         current_user = db.session.get(User, viewer_id)
@@ -219,7 +222,7 @@ def _legacy_rows(viewer_id, ids):
             rec_dict['is_highlighted'] = user_highlighted
             rec_dict['is_archived'] = get_user_archived(recording, current_user)
             rec_dict['can_edit'] = has_recording_access(recording, current_user, require_edit=True)
-            rec_dict['can_delete'] = is_owner and (rec_module.USERS_CAN_DELETE or current_user.is_admin)
+            rec_dict['can_delete'] = is_owner and may_delete_recordings(current_user)
             if not is_owner:
                 owner = db.session.get(User, recording.user_id)
                 rec_dict['owner_username'] = _legacy_owner_username(owner)
@@ -426,7 +429,8 @@ VIEWS = [
 @pytest.mark.parametrize("params", VIEWS)
 def test_payload_matches_the_per_row_path(world, params, show_usernames):
     params = {k: (world["marker"] if v == "MARKER" else v) for k, v in params.items()}
-    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", show_usernames):
+    # Folders on, so the recordings' folders are part of the payload
+    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", show_usernames), folders_on():
         body = _page(world["viewer"], **params)
         rows = body["recordings"]
         assert rows, "every view of the fixture lists something"
@@ -441,15 +445,20 @@ def test_payload_matches_the_per_row_path(world, params, show_usernames):
 def test_fixture_covers_every_kind_of_row(world):
     """Guards the parity test against a fixture that stopped exercising a case."""
     w = world
-    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", True):
+    with patch.object(rec_module, "SHOW_USERNAMES_IN_UI", True), folders_on():
         rows = {r["id"]: r for r in _page(w["viewer"], q=w["marker"])["recordings"]}
     assert set(rows) == {w[k] for k in ("a", "b", "c", "d", "e", "v1", "v2", "s1", "s2", "s3", "s4", "s5", "s6")}
     default_ids = {r["id"] for r in _page(w["viewer"])["recordings"]}
     assert default_ids == set(rows) - {w["b"], w["s5"]}           # archived by owner / by recipient
 
     a, b, s1, s2, s3, s4, s5, s6 = (rows[w[k]] for k in ("a", "b", "s1", "s2", "s3", "s4", "s5", "s6"))
-    # owned: tags in order, hidden group tag dropped, counts over all recordings
-    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag"]
+    # owned: tags in order, counts over all recordings; the group tag of a
+    # group the owner is not in is shown last, marked, with name, colour and
+    # group only
+    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag", "Outsiders"]
+    outsiders = a["tags"][2]
+    assert outsiders["is_foreign"] is True and outsiders["group_name"]
+    assert "custom_prompt" not in outsiders and "recording_count" not in outsiders
     assert a["tags"][0]["recording_count"] == 4 and a["tags"][0]["naming_template_name"] == "Naming T"
     assert a["tags"][1]["group_name"].startswith(f"{_PREFIX}_member_") and a["tags"][1]["recording_count"] == 3
     assert a["folder"]["recording_count"] == 4 and a["folder"]["export_template_name"] == "Export T"
@@ -608,14 +617,18 @@ def test_v1_and_shared_with_me_statements_do_not_grow_with_rows(kind):
 # --------------------------------------------------------------------------- #
 
 def _legacy_get_recordings(viewer_id):
-    """GET /recordings before the batching, verbatim."""
+    """GET /recordings before the batching, verbatim.
+
+    The simple list now answers without rendered Markdown, so the reference
+    rows use the same contract: the HTML keys stay present but empty.
+    """
     with app.app_context():
         current_user = db.session.get(User, viewer_id)
         stmt = select(Recording).where(Recording.user_id == current_user.id).order_by(Recording.created_at.desc())
         recordings = db.session.execute(stmt).scalars().all()
         dup_map = Recording.get_duplicate_info_map(current_user.id)
         return json.loads(json.dumps([
-            recording.to_dict(viewer_user=current_user, duplicate_info_map=dup_map)
+            recording.to_dict(include_html=False, viewer_user=current_user, duplicate_info_map=dup_map)
             for recording in recordings
         ]))
 
@@ -766,12 +779,14 @@ def _legacy_overview(viewer_id):
 
 def test_get_recordings_matches_the_per_row_path(world):
     w = world
-    rows = _get(w["viewer"], "/recordings")
-    assert [r["id"] for r in rows] == [w[k] for k in ("v2", "v1", "e", "d", "c", "b", "a")]
-    assert rows == _legacy_get_recordings(w["viewer"])
+    with folders_on():
+        rows = _get(w["viewer"], "/recordings")
+        assert [r["id"] for r in rows] == [w[k] for k in ("v2", "v1", "e", "d", "c", "b", "a")]
+        assert rows == _legacy_get_recordings(w["viewer"])
     a = rows[-1]
     assert a["events"][0]["title"] == "Kickoff" and a["notes"] == "owner notes" and a["transcription"] == "hello"
-    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag"] and a["tags"][0]["recording_count"] == 4
+    assert [t["name"] for t in a["tags"]] == ["Personal", "TeamTag", "Outsiders"] \
+        and a["tags"][0]["recording_count"] == 4
     assert (a["shared_with_count"], a["public_share_count"]) == (2, 1)
     assert a["duplicate_info"]["total_copies"] == 2 and a["folder"]["recording_count"] == 4
 
@@ -839,3 +854,74 @@ def test_full_list_tag_folder_and_overview_statements_do_not_grow_with_rows(kind
             assert count <= STATEMENT_BOUND
     finally:
         _cleanup(small_users + large_users, small_groups + large_groups)
+
+
+# --------------------------------------------------------------------------- #
+# Kept span of each copy (#761)
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def span_copies():
+    """Recordings of one owner and one file hash, one per (start, end, duration)."""
+    owners = []
+
+    def make(*spans):
+        with app.app_context():
+            owner = _user("span")
+            owners.append(owner.id)
+            file_hash = uuid.uuid4().hex
+            base = datetime(2026, 1, 1, 9, 0)
+            ids = []
+            for i, (start, end, duration) in enumerate(spans):
+                rec = _rec(owner, f"Copy {i}", "spans", file_hash=file_hash, upload_trim_start=start,
+                           upload_trim_end=end, audio_duration_seconds=duration,
+                           created_at=base + timedelta(minutes=i))
+                ids.append(rec.id)
+            db.session.commit()
+            return owner.id, ids
+
+    yield make
+    _cleanup(owners, [])
+
+
+def _copies_by_path(owner_id, row_id):
+    """duplicate_info of one row from the page (batch), GET /recordings (map) and the per-row path."""
+    page = next(r for r in _page(owner_id)["recordings"] if r["id"] == row_id)
+    full = next(r for r in _get(owner_id, "/recordings") if r["id"] == row_id)
+    per_row = _legacy_plain_rows(owner_id, [row_id])[0]
+    return {"page": page["duplicate_info"], "map": full["duplicate_info"], "per_row": per_row["duplicate_info"]}
+
+
+def test_duplicate_entries_carry_the_kept_span_and_length(span_copies):
+    owner, (a, b, c) = span_copies((1, 4, 3.0), (1, 4, 3.0), (3, 5, 2.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert info["total_copies"] == 3, path
+        assert [e["id"] for e in info["copies"]] == [a, b, c], path
+        spans = {e["id"]: (e["upload_trim_start"], e["upload_trim_end"], e["kept_seconds"]) for e in info["copies"]}
+        assert spans == {a: (1, 4, 3), b: (1, 4, 3), c: (3, 5, 2)}, path
+
+
+def test_duplicate_entries_mark_only_the_same_span(span_copies):
+    owner, (a, b, c) = span_copies((1, 4, 3.0), (1, 4, 3.0), (3, 5, 2.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: True, b: True, c: False}, path
+        assert {e["id"]: e["is_self"] for e in info["copies"]} == {a: True, b: False, c: False}, path
+    for path, info in _copies_by_path(owner, c).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: False, b: False, c: True}, path
+
+
+def test_untrimmed_copies_mark_each_other(span_copies):
+    # The stored duration is the kept audio: an upload of a 60 s file that
+    # keeps from 0:05 stores 55 s.
+    owner, (a, b, c) = span_copies((None, None, 60.0), (None, None, 60.0), (5, None, 55.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: True, b: True, c: False}, path
+        assert {e["id"]: e["kept_seconds"] for e in info["copies"]} == {a: 60, b: 60, c: 55}, path
+    for path, info in _copies_by_path(owner, c).items():
+        assert {e["id"]: e["is_same_span"] for e in info["copies"]} == {a: False, b: False, c: True}, path
+
+
+def test_a_blank_start_is_the_start_of_the_file(span_copies):
+    owner, (a, b) = span_copies((None, 4, 4.0), (0, 4, 4.0))
+    for path, info in _copies_by_path(owner, a).items():
+        assert all(e["is_same_span"] for e in info["copies"]), path

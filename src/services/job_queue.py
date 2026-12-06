@@ -14,7 +14,7 @@ import json
 import threading
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 
@@ -29,18 +29,35 @@ SUMMARY_WORKERS = int(os.environ.get('SUMMARY_QUEUE_WORKERS', '2'))
 INDEX_WORKERS = int(os.environ.get('INDEX_QUEUE_WORKERS', '1'))
 CONVERT_WORKERS = int(os.environ.get('CONVERT_QUEUE_WORKERS', '2'))
 MAX_RETRIES = int(os.environ.get('JOB_MAX_RETRIES', '3'))
+# The delay before a retry after a transient failure: 5 s after the first
+# failed attempt, then twice as long after each further one, at most 5 min
+# (#756).
+RETRY_BASE_DELAY_SECONDS = 5
+RETRY_MAX_DELAY_SECONDS = 300
+
+
+def retry_delay_seconds(retry_count):
+    """Seconds to wait before the next attempt, after retry_count failed attempts."""
+    exponent = max(retry_count - 1, 0)
+    if exponent >= 16:
+        return RETRY_MAX_DELAY_SECONDS
+    return min(RETRY_BASE_DELAY_SECONDS * 2 ** exponent, RETRY_MAX_DELAY_SECONDS)
 POLL_INTERVAL = 1.0  # seconds between checking for new jobs
+# Hours a completed job row is kept after it ended (the daily cleanup).
+COMPLETED_JOB_RETENTION_HOURS = 7 * 24
 
 # Job type categories.
 #
-# 'stitch' (server-side recording-session assembly, #287 c/d) lives in the
-# transcription category on purpose: it is the local ffmpeg concat step that
-# gates the recording's transcription, and putting it here means the existing
-# transcription workers claim it, get_queue_status counts it, and
-# get_position_in_queue places it — no separate worker pool or queue needed.
-# Every consumer routes via "SUMMARY_JOBS if ... else TRANSCRIPTION_JOBS", so
-# membership in this list is the single source of truth for the whole pipeline.
-TRANSCRIPTION_JOBS = ['transcribe', 'reprocess_transcription', 'stitch', 'merge']
+# 'stitch' (server-side recording-session assembly) and 'ingest_upload' (a
+# sliced upload's deferred ingestion) live in the transcription category on
+# purpose: they are the local ffmpeg and ingest steps that gate the
+# recording's transcription, and putting them here means the existing
+# transcription workers claim them, get_queue_status counts them, and
+# get_position_in_queue places them — no separate worker pool or queue
+# needed. Every consumer routes via "SUMMARY_JOBS if ... else
+# TRANSCRIPTION_JOBS", so membership in this list is the single source of
+# truth for the whole pipeline.
+TRANSCRIPTION_JOBS = ['transcribe', 'reprocess_transcription', 'stitch', 'ingest_upload', 'merge']
 SUMMARY_JOBS = ['summarize', 'reprocess_summary', 'translate_transcription']
 # Building a recording's Inquire chunks (embeddings) has its own workers, so a
 # slow embedding model never holds up a transcription or a summary (#541).
@@ -63,6 +80,7 @@ JOB_RUNNERS = {
     'summarize': '_run_summarization',
     'reprocess_summary': '_run_reprocess_summary',
     'stitch': '_run_stitch',
+    'ingest_upload': '_run_ingest_upload',
     'merge': '_run_merge',
     'translate_transcription': '_run_translation',
     'index_chunks': '_run_index_chunks',
@@ -111,6 +129,27 @@ class StitchTargetMismatch(Exception):
 
     The job fails without a retry and without touching the recording row:
     marking that row FAILED could hit another user's recording (#505).
+    """
+
+
+class SlicedUploadTargetMismatch(Exception):
+    """A deferred sliced-upload job's session belongs to another recording.
+
+    Same rule as :class:`StitchTargetMismatch`: the job fails without a
+    retry and without touching the recording row, which is not its own.
+    """
+
+
+class SlicedUploadIngestDeferred(Exception):
+    """A deferred sliced upload could not start yet; its rows stay pending.
+
+    ``POST /upload/cancel``'s claim belongs to one copy of an upload and
+    goes stale after a while. A worker that died inside that window leaves
+    the claim behind, and a later job naming the same upload gets
+    ``upload_in_progress``. That is not a failure of the file, so neither
+    the session nor the placeholder is failed: the job ends and a later
+    replay or cleanup re-enqueue starts a fresh attempt once the claim has
+    gone stale.
     """
 
 
@@ -349,8 +388,12 @@ class FairJobQueue:
                 from src.models import ProcessingJob
 
                 try:
-                    order = self.turn_order(job_types)
-                    candidate_job = order[0] if order else None
+                    # A job waiting out its retry delay keeps its place in
+                    # line, but the next one is claimed meanwhile (#756).
+                    now = datetime.utcnow()
+                    candidate_job = next(
+                        (job for job in self.turn_order(job_types)
+                         if job.retry_after_at is None or job.retry_after_at <= now), None)
 
                     if candidate_job:
                         # Atomically claim the job - only succeeds if status is still 'queued'
@@ -364,7 +407,7 @@ class FairJobQueue:
                                 ProcessingJob.status == 'queued'  # Critical: only claim if still queued
                             )
                             # A retried job reports its progress from 0 again.
-                            .values(status='processing', started_at=claim_time,
+                            .values(status='processing', started_at=claim_time, retry_after_at=None,
                                     progress_done=None, progress_total=None,
                                     progress_kind=None, stage=None, stage_detail=None)
                         )
@@ -540,6 +583,8 @@ class FairJobQueue:
                     return
                 job.status = 'completed'
                 job.completed_at = datetime.utcnow()
+                # The error of an earlier attempt is not this job's outcome.
+                job.error_message = None
                 # A cancel that arrived after the last safe point came too
                 # late: the job is complete. The state kept for a cancel is
                 # a copy of the old transcript and is not kept any longer.
@@ -569,14 +614,7 @@ class FairJobQueue:
                     # was used up. The job ran to its end, so the notices
                     # are those of a failed transcription, sent once (#595
                     # left both silent).
-                    try:
-                        self._emit_failure_webhook(job_type, recording_id, terminal_error)
-                    except Exception as e:
-                        logger.warning(f"Webhook emit on job {job_id} terminal failure failed: {e}")
-                    try:
-                        self._emit_failure_email(job_type, recording_id, terminal_error)
-                    except Exception as e:
-                        logger.warning(f"Failure email for job {job_id} failed: {e}")
+                    self._emit_failure_notices(job_type, recording_id, terminal_error, job_id)
                 elif runner_outcome is SUMMARY_QUEUED:
                     # The summary job ends the processing and sends the
                     # notices of the transcription (D#663).
@@ -626,9 +664,12 @@ class FairJobQueue:
                     self._finish_canceled(job_id, recording_id, loaded_created_at, job_created_at)
                     return
 
-                if isinstance(e, StitchTargetMismatch):
-                    # The same session and recording would mismatch again, so
-                    # no retry; the recording row is not this job's (#596).
+                if isinstance(e, (StitchTargetMismatch, SlicedUploadTargetMismatch,
+                                  SlicedUploadIngestDeferred)):
+                    # The same session and recording would mismatch again, or
+                    # another copy of the upload still holds its claim, so no
+                    # retry now; the recording and session rows are left as
+                    # they are for a later replay or cleanup attempt (#596).
                     try:
                         job = own_job()
                         if job:
@@ -681,7 +722,9 @@ class FairJobQueue:
                             # Re-queue for retry
                             job.status = 'queued'
                             job.started_at = None
-                            logger.info(f"Job {job_id} re-queued for retry ({job.retry_count}/{MAX_RETRIES})")
+                            delay = retry_delay_seconds(job.retry_count)
+                            job.retry_after_at = datetime.utcnow() + timedelta(seconds=delay)
+                            logger.info(f"Job {job_id} re-queued for retry ({job.retry_count}/{MAX_RETRIES}) in {delay}s")
                             if isinstance(e, SummaryStepFailed):
                                 # The summary step set FAILED before the queue
                                 # decided to retry; the summary is still pending.
@@ -703,11 +746,17 @@ class FairJobQueue:
                             # Always keep recordings with FAILED status so users can see the error
                             # and reprocess later (e.g., when ASR server recovers)
                             if recording and not is_background(job_type):
+                                # A failed run drops the summary an edit deferred.
+                                from src.services.reprocessing import clear_deferred_follow_up_summary
+                                clear_deferred_follow_up_summary(recording)
                                 # Keep the recording with FAILED status so user can see the error and fix settings.
                                 # The summary after a transcript leaves it
                                 # COMPLETED with the transcript; finished
                                 # below, after this commit (D#663).
-                                recording.status = 'COMPLETED' if auto_summary else 'FAILED'
+                                from src.services.recording_outcome import mark_completed, mark_failed
+                                if auto_summary:
+                                    # The summary's error stays visible (#583).
+                                    mark_completed(recording, keep_error=True)
                                 # Format the error for nice display. A failed summary
                                 # job keeps the transcript and shows the error as the
                                 # summary; it used to overwrite a good transcript (#412).
@@ -723,14 +772,17 @@ class FairJobQueue:
                                     recording.clear_summary_prompt_used()
                                 else:
                                     recording.transcription = format_error_for_storage(error_str)
-                                if not isinstance(e, SummaryStepFailed):
-                                    # The v1 API reports error_message for FAILED
-                                    # recordings; this path never set it (#583).
-                                    try:
-                                        from src.utils.error_formatting import sanitize_error_message
-                                        recording.error_message = sanitize_error_message(error_str)
-                                    except Exception:
-                                        recording.error_message = error_str[:1000]
+                                # The v1 API reports error_message for FAILED
+                                # recordings; this path never set it (#583).
+                                # A failed summary step stored its own
+                                # message, which is kept.
+                                message = (recording.error_message or error_str
+                                           if isinstance(e, SummaryStepFailed) else error_str)
+                                if not auto_summary:
+                                    mark_failed(recording, message)
+                                elif not isinstance(e, SummaryStepFailed):
+                                    from src.utils.error_formatting import sanitize_error_message
+                                    recording.error_message = sanitize_error_message(error_str)
 
                             if is_permanent_error:
                                 logger.error(f"Job {job_id} failed permanently (non-retryable error)")
@@ -754,18 +806,23 @@ class FairJobQueue:
                     self._finish_auto_summary(recording_id)
 
                 if notify_failure:
-                    try:
-                        self._emit_failure_webhook(job_type, recording_id, error_str)
-                    except Exception as emit_error:
-                        logger.warning(f"Webhook emit on job {job_id} failure failed: {emit_error}")
-                    try:
-                        self._emit_failure_email(job_type, recording_id, error_str)
-                    except Exception as emit_error:
-                        logger.warning(f"Failure email for job {job_id} failed: {emit_error}")
+                    self._emit_failure_notices(job_type, recording_id, error_str, job_id)
                     if auto_summary:
                         # The transcript is ready and the recording COMPLETED.
                         self._emit_completion_notices('transcribe', recording_id, job_id)
 
+
+    def _emit_failure_notices(self, job_type, recording_id, error, job_id):
+        """Everything that tells about a failed job: the webhook and the
+        email. Best-effort; the one place both failure paths (raised and
+        terminal) send them. The processing queue shows the failure in the
+        app, so it has no in-app notice."""
+        for name, emit in (('Webhook', self._emit_failure_webhook),
+                           ('Email', self._emit_failure_email)):
+            try:
+                emit(job_type, recording_id, error)
+            except Exception as e:
+                logger.warning(f"{name} for the failure of job {job_id} failed: {e}")
 
     def _emit_completion_notices(self, job_type, recording_id, job_id):
         """The completion webhook and email of a job; best-effort."""
@@ -783,12 +840,13 @@ class FairJobQueue:
         """The steps after COMPLETED for a recording whose summary failed (D#663).
 
         Events come from the transcript alone, as with auto-summary off.
-        Best-effort: the recording is COMPLETED already.
+        Best-effort: the recording is COMPLETED already. The summary's error
+        message is kept (#583).
         """
         from src.database import db
         try:
             from src.tasks.processing import finish_processing
-            finish_processing(recording_id)
+            finish_processing(recording_id, keep_error=True)
         except Exception as e:
             logger.error(f"Steps after the failed summary of recording {recording_id} failed "
                          f"(recording stays COMPLETED): {describe_error(e)}")
@@ -888,9 +946,19 @@ class FairJobQueue:
         Returns the error message of a failure without retry (an empty
         transcript, an exhausted transcription budget), else None.
         """
-        from src.tasks.processing import transcribe_audio_task
+        from src.tasks.processing import transcribe_audio_task, transcript_is_stored, finish_stored_transcript
         from flask import current_app
         from src.services.storage import get_storage_service
+
+        # An earlier attempt of this upload's transcription stored the
+        # transcript, and a later step of the queue failed (the completion
+        # commit, #721). The transcript is kept: no second ASR run, and the
+        # audio is not fetched again. A reprocess is another job type and
+        # always runs ASR.
+        if job_type == 'transcribe' and job.is_new_upload and transcript_is_stored(recording):
+            logger.info(f"Job {job.id}: recording {recording.id} has its transcript already; "
+                        f"finishing without a second transcription")
+            return finish_stored_transcript(recording.id)
 
         storage = get_storage_service()
         audio_path = (recording.audio_path or '').strip()
@@ -998,7 +1066,8 @@ class FairJobQueue:
             # except in cases where stitch raised before touching it; do both
             # defensively.
             from src.models import RecordingSession
-            recording.status = 'FAILED'
+            from src.services.recording_outcome import mark_failed
+            mark_failed(recording, e)
             recording.transcription = f"Processing failed: {e}"
             sess = db.session.get(RecordingSession, session_id)
             if sess and sess.status not in ('finalized', 'aborted', 'expired'):
@@ -1012,6 +1081,36 @@ class FairJobQueue:
             user_id=recording.user_id,
             metadata=metadata,
         )
+
+    def _run_ingest_upload(self, job, recording, params, job_type=None):
+        """Fill a sliced upload's placeholder recording off the request path.
+
+        The request has already created the recording and answered with its
+        id; this job reassembles the slices and runs the ordinary upload
+        pipeline into that row, so hashing, probing and conversion never
+        hold a request slot. A failure marks the session and the placeholder
+        failed and removes the slices (see
+        :func:`src.api.recording_sessions.run_sliced_upload_ingest`).
+        """
+        from src.models import RecordingSession
+        from src.database import db
+        from src.api.recording_sessions import run_sliced_upload_ingest
+
+        session_id = (params or {}).get('session_id')
+        if not session_id:
+            raise ValueError("ingest_upload job missing required 'session_id' param")
+
+        # Never let a mismatched job write to a recording it does not own.
+        sess = db.session.get(RecordingSession, session_id)
+        if sess is not None and (sess.finalized_recording_id != recording.id
+                                 or sess.user_id != recording.user_id):
+            logger.error(
+                f"Ingest job {job.id}: session {session_id} does not belong to "
+                f"recording {recording.id}; job dropped")
+            raise SlicedUploadTargetMismatch(
+                f"Recording session {session_id} does not belong to recording {recording.id}")
+
+        run_sliced_upload_ingest(session_id, recording.id)
 
     def _run_merge(self, job, recording, params, job_type=None):
         """Concatenate source recordings' audio into this recording (#323).
@@ -1027,8 +1126,8 @@ class FairJobQueue:
         try:
             run_merge_job(recording, params)
         except MergeError as e:
-            recording.status = 'FAILED'
-            recording.error_message = str(e)
+            from src.services.recording_outcome import mark_failed
+            mark_failed(recording, e)
             recording.transcription = f"Processing failed: {e}"
             db.session.commit()
             raise
@@ -1170,6 +1269,11 @@ class FairJobQueue:
                 if recording:
                     if is_background(job_type):
                         # Leave recording status untouched.
+                        pass
+                    elif job_type == 'ingest_upload':
+                        # Keep the placeholder in STITCHING until the job
+                        # itself fills it, so a retry can tell an ingest no
+                        # worker has run from one that already committed.
                         pass
                     elif job_type in SUMMARY_JOBS:
                         recording.status = 'SUMMARIZING'
@@ -1334,11 +1438,20 @@ class FairJobQueue:
                 ProcessingJob.job_type.notin_(BACKGROUND_JOBS)
             ).first()
 
-            if not job:
-                return None
+            return self.position_of_job(job)
 
+    def position_of_job(self, job) -> Optional[int]:
+        """Place of an already loaded job among the queued jobs of its queue
+        (1 = next); None when the job is missing or not queued."""
+        if job is None or job.status != 'queued':
+            return None
+        with self._app_context(reuse=True):
             order = self.turn_order(jobs_for_queue(queue_name_for(job.job_type)))
-            return next(i for i, queued in enumerate(order, 1) if queued.id == job.id)
+            return next((i for i, queued in enumerate(order, 1) if queued.id == job.id), None)
+
+    def stage_of_job(self, job) -> Optional[str]:
+        """The stage name of an already loaded job (see get_stage)."""
+        return self.STAGES.get(queue_name_for(job.job_type)) if job else None
 
     # Names of the queues as the API reports a recording's stage.
     STAGES = {'convert': 'conversion', 'transcription': 'transcription', 'summary': 'summary'}
@@ -1350,8 +1463,7 @@ class FairJobQueue:
         Background jobs (translation, Inquire chunks) are not the recording's
         stage.
         """
-        job = self.get_active_job(recording_id)
-        return self.STAGES.get(queue_name_for(job.job_type)) if job else None
+        return self.stage_of_job(self.get_active_job(recording_id))
 
     def get_active_job(self, recording_id: int):
         """The recording's waiting or running job, the newest when it has
@@ -1366,6 +1478,19 @@ class FairJobQueue:
                 ProcessingJob.job_type.notin_(BACKGROUND_JOBS)
             ).order_by(ProcessingJob.id.desc()).first()
 
+    def get_active_jobs(self, recording_id: int) -> list:
+        """All of the recording's waiting or running jobs, newest first, in
+        one query. The first is get_active_job; the last waiting one is the
+        job get_position_in_queue places. Background jobs are not counted."""
+        with self._app_context(reuse=True):
+            from src.models import ProcessingJob
+
+            return ProcessingJob.query.filter(
+                ProcessingJob.recording_id == recording_id,
+                ProcessingJob.status.in_(['queued', 'processing']),
+                ProcessingJob.job_type.notin_(BACKGROUND_JOBS)
+            ).order_by(ProcessingJob.id.desc()).all()
+
     def get_job_for_recording(self, recording_id: int):
         """Get the active job for a recording."""
         with self._app_context(reuse=True):
@@ -1376,28 +1501,39 @@ class FairJobQueue:
                 ProcessingJob.status.in_(['queued', 'processing'])
             ).first()
 
-    def cleanup_old_jobs(self, max_age_hours: int = 24):
-        """Remove completed/failed jobs older than max_age_hours, and jobs of deleted recordings."""
+    def cleanup_old_jobs(self, max_age_hours: int = COMPLETED_JOB_RETENTION_HOURS,
+                         failed_max_age_hours: Optional[int] = None):
+        """Remove ended jobs past their retention, and jobs of deleted recordings.
+
+        A completed job goes max_age_hours after it ended (7 days by default). A
+        failed job is kept for failed_max_age_hours, by default the hot
+        setting job_failed_retention_hours (168), so that an administrator
+        can still look into it on the Jobs tab; 0 keeps failed jobs until
+        they are cleared.
+        """
         self.purge_orphaned_jobs()
         with self._app_context():
             from src.database import db
             from src.models import ProcessingJob
             from datetime import timedelta
+            from src.utils import system_settings
 
-            cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
+            if failed_max_age_hours is None:
+                failed_max_age_hours = system_settings.get('job_failed_retention_hours')
+            now = datetime.utcnow()
+            expired = ProcessingJob.status == 'completed'
+            expired = db.and_(expired, ProcessingJob.completed_at < now - timedelta(hours=max_age_hours))
+            if failed_max_age_hours and failed_max_age_hours > 0:
+                expired = db.or_(expired, db.and_(
+                    ProcessingJob.status == 'failed',
+                    ProcessingJob.completed_at < now - timedelta(hours=failed_max_age_hours)))
 
             # An ASR service job that could not be removed when its
             # processing job ended gets a last attempt before the row goes.
-            for job in ProcessingJob.query.filter(
-                    ProcessingJob.status.in_(['completed', 'failed']),
-                    ProcessingJob.completed_at < cutoff,
-                    ProcessingJob.provider_task.isnot(None)).all():
+            for job in ProcessingJob.query.filter(expired, ProcessingJob.provider_task.isnot(None)).all():
                 self._release_remote_task(job)
 
-            deleted = ProcessingJob.query.filter(
-                ProcessingJob.status.in_(['completed', 'failed']),
-                ProcessingJob.completed_at < cutoff
-            ).delete(synchronize_session=False)
+            deleted = ProcessingJob.query.filter(expired).delete(synchronize_session=False)
 
             if deleted:
                 db.session.commit()
@@ -1433,6 +1569,10 @@ class FairJobQueue:
         # merge or multi-file join whose audio was never assembled (#592).
         'convert': 'recording.transcription.failed',
         'merge': 'recording.transcription.failed',
+        # A deferred sliced upload that fails while assembling or ingesting
+        # never reaches the transcribe job that would report this, and the
+        # request has already answered, so the job reports it here.
+        'ingest_upload': 'recording.transcription.failed',
     }
 
     # No `summary.started` in the vocabulary today; if one is added later,
@@ -1559,9 +1699,9 @@ class FairJobQueue:
                 logger.info(f"Sent completion email for recording {recording_id} to user {owner.id}")
 
     def _emit_failure_email(self, job_type: str, recording_id: int, error: str):
-        # A failed conversion (#543) or merge (#592) means the transcript
-        # will never come.
-        if job_type not in self._EMAIL_JOB_TYPES + ('convert', 'merge'):
+        # A failed conversion (#543), merge (#592) or deferred sliced-upload
+        # ingest means the transcript will never come.
+        if job_type not in self._EMAIL_JOB_TYPES + ('convert', 'merge', 'ingest_upload'):
             return
         with self._app_context():
             from src.services.email import send_transcription_failed_email

@@ -115,26 +115,12 @@ class ASREndpointConnector(BaseTranscriptionConnector):
 
     @property
     def timeout(self):
-        """Get ASR timeout, reading fresh from env/DB each time to respect runtime changes."""
-        # Environment variables take priority
-        env_timeout = os.environ.get('ASR_TIMEOUT') or os.environ.get('asr_timeout_seconds')
-        if env_timeout:
-            try:
-                return int(env_timeout)
-            except (ValueError, TypeError):
-                pass
-
-        # Try database setting (Admin UI)
-        try:
-            from src.models import SystemSetting
-            db_timeout = SystemSetting.get_setting('asr_timeout_seconds', None)
-            if db_timeout is not None:
-                return int(db_timeout)
-        except Exception:
-            pass
-
-        # Fall back to config value from initialization
-        return self._config_timeout
+        """The asr_timeout_seconds setting (saved, else ASR_TIMEOUT in .env),
+        else the timeout of the connector's configuration. Read on every
+        request, so a saved change applies to the next one."""
+        from src.utils import system_settings
+        value = system_settings.explicit('asr_timeout_seconds')
+        return self._config_timeout if value is None else value
 
     def _validate_config(self) -> None:
         """Validate required configuration."""
@@ -303,6 +289,18 @@ class ASREndpointConnector(BaseTranscriptionConnector):
                 status_code=e.response.status_code
             ) from e
 
+        except httpx.ReadTimeout as e:
+            # The whole file was sent and the answer timed out. The service
+            # may still be working on the audio, so the job is not retried
+            # with a second upload of the file (#756, #771). A connect or
+            # write timeout below is retried: the file did not fully arrive.
+            logger.error(f"ASR request timed out after {self.timeout}s waiting for the answer")
+            error = TranscriptionError(
+                f"ASR request timed out after {self.timeout}s waiting for the answer; "
+                f"the service may still be processing the audio")
+            error.permanent = True
+            raise error from e
+
         except httpx.TimeoutException as e:
             logger.error(f"ASR request timed out after {self.timeout}s")
             raise TranscriptionError(f"ASR request timed out after {self.timeout}s") from e
@@ -319,16 +317,8 @@ class ASREndpointConnector(BaseTranscriptionConnector):
 
     def _async_jobs_enabled(self) -> bool:
         """The asr_async_jobs setting (ASR_ASYNC_JOBS in .env, default on)."""
-        from src.utils.system_settings import env_fallback
-        fallback = env_fallback('ASR_ASYNC_JOBS', True)
-        try:
-            from flask import has_app_context
-            if has_app_context():
-                from src.models import SystemSetting
-                return bool(SystemSetting.get_setting('asr_async_jobs', fallback))
-        except Exception:
-            pass
-        return fallback
+        from src.utils import system_settings
+        return bool(system_settings.get('asr_async_jobs'))
 
     def _job_capabilities(self) -> Optional[Dict[str, Any]]:
         """The service's job capabilities, or None when it has no jobs API.

@@ -6,12 +6,14 @@ who are admins get edit access, others read access. Only completed
 recordings are shared this way; recordings still processing get their
 shares when processing completes (apply_team_tag_auto_shares).
 
-The web route, API v1 (POST and PUT tags) and the end of processing call
-these functions, so a tag shares the same way wherever it is applied.
+src/services/tag_apply.py (every path that puts a tag on a recording) and
+the end of processing call these functions, so a tag shares the same way
+wherever it is applied.
 """
 
 from flask import current_app
 
+from src.services.recording_access import EDIT, can, is_owner
 from src.database import db
 
 
@@ -19,7 +21,22 @@ def _sharing_enabled(enabled):
     if enabled is not None:
         return bool(enabled)
     from src import app as app_module
-    return bool(getattr(app_module, 'ENABLE_INTERNAL_SHARING', False))
+    return bool(app_module.ENABLE_INTERNAL_SHARING)
+
+
+def group_share_members(tag, sharing_enabled=None):
+    """The group memberships tag shares a recording with, by its settings.
+
+    sharing_enabled: the caller's ENABLE_INTERNAL_SHARING (None reads src.app's).
+    """
+    from src.models import GroupMembership
+    if not tag.group_id or not _sharing_enabled(sharing_enabled):
+        return []
+    if tag.auto_share_on_apply:
+        return GroupMembership.query.filter_by(group_id=tag.group_id).all()
+    if tag.share_with_group_lead:
+        return GroupMembership.query.filter_by(group_id=tag.group_id, role='admin').all()
+    return []
 
 
 def share_targets(recording, tag, require_completed=True, sharing_enabled=None):
@@ -27,23 +44,18 @@ def share_targets(recording, tag, require_completed=True, sharing_enabled=None):
 
     sharing_enabled: the caller's ENABLE_INTERNAL_SHARING (None reads src.app's).
     """
-    from src.models import GroupMembership, InternalShare
-    if not tag.group_id or not _sharing_enabled(sharing_enabled):
-        return []
+    from src.models import InternalShare
     if require_completed and recording.status != 'COMPLETED':
         return []
-    if tag.auto_share_on_apply:
-        members = GroupMembership.query.filter_by(group_id=tag.group_id).all()
-    elif tag.share_with_group_lead:
-        members = GroupMembership.query.filter_by(group_id=tag.group_id, role='admin').all()
-    else:
+    members = group_share_members(tag, sharing_enabled=sharing_enabled)
+    if not members:
         return []
     already = {uid for (uid,) in db.session.query(InternalShare.shared_with_user_id)
                .filter(InternalShare.recording_id == recording.id)}
     return [m for m in members if m.user_id != recording.user_id and m.user_id not in already]
 
 
-def group_tag_apply_error(recording, group_id, user, has_recording_access):
+def group_tag_apply_error(recording, group_id, user):
     """Why user may not put a tag of group group_id on recording, as an error key, or None.
 
     The rule of the single-tag route: a member of the group, the recording's
@@ -56,9 +68,9 @@ def group_tag_apply_error(recording, group_id, user, has_recording_access):
     membership = GroupMembership.query.filter_by(group_id=group_id, user_id=user.id).first()
     if not membership:
         return 'tag_access_denied'
-    if recording.user_id != user.id and membership.role != 'admin':
+    if not is_owner(recording, user) and membership.role != 'admin':
         return 'group_tag_apply_restricted'
-    if not has_recording_access(recording, user, require_edit=True):
+    if not can(user, recording, EDIT):
         return 'group_tag_apply_denied'
     return None
 

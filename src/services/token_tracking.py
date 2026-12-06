@@ -4,14 +4,13 @@ Token usage tracking service for monitoring LLM API consumption and budget enfor
 
 import logging
 from datetime import date, timedelta
-from typing import Tuple, Optional, Dict, List
+from typing import Dict, List
 
 from sqlalchemy import func, extract
 
 from src.database import db
+from src.services.usage_aggregate import add_daily_usage
 from src.models.token_usage import TokenUsage
-from src.models.user import User
-from src.utils.localization import format_percent, translate
 
 logger = logging.getLogger(__name__)
 
@@ -66,121 +65,29 @@ class TokenTracker:
             cached_tokens: Prompt tokens served from a prefix cache (cache reads)
             cache_write_tokens: Prompt tokens written into the cache on this call
         """
-        try:
-            today = date.today()
-
-            # Find or create today's record for this user/operation
-            usage = TokenUsage.query.filter_by(
-                user_id=user_id,
-                date=today,
-                operation_type=operation_type
-            ).first()
-
-            if usage:
-                # Update existing record
-                usage.prompt_tokens += prompt_tokens
-                usage.completion_tokens += completion_tokens
-                usage.total_tokens += total_tokens
-                usage.cached_tokens = (usage.cached_tokens or 0) + (cached_tokens or 0)
-                usage.cache_write_tokens = (usage.cache_write_tokens or 0) + (cache_write_tokens or 0)
-                usage.request_count += 1
-                if cost:
-                    usage.cost += cost
-                if model_name:
-                    usage.model_name = model_name  # Update to latest model used
-            else:
-                # Create new record
-                usage = TokenUsage(
-                    user_id=user_id,
-                    date=today,
-                    operation_type=operation_type,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    cached_tokens=cached_tokens or 0,
-                    cache_write_tokens=cache_write_tokens or 0,
-                    request_count=1,
-                    model_name=model_name,
-                    cost=cost or 0.0
-                )
-                db.session.add(usage)
-
-            db.session.commit()
+        # A concurrent first write of the day is added to the row the
+        # other writer stored (#722); see src/services/usage_aggregate.py.
+        result = add_daily_usage(
+            TokenUsage,
+            key={'user_id': user_id, 'date': date.today(), 'operation_type': operation_type},
+            amounts={
+                'prompt_tokens': prompt_tokens or 0,
+                'completion_tokens': completion_tokens or 0,
+                'total_tokens': total_tokens or 0,
+                'cached_tokens': cached_tokens or 0,
+                'cache_write_tokens': cache_write_tokens or 0,
+                'cost': cost or 0.0,
+                'request_count': 1,
+            },
+            latest={'model_name': model_name or None},
+            label='token usage',
+        )
+        if result is not None:
             logger.debug(f"Recorded {total_tokens} tokens for user {user_id}, operation {operation_type}")
-            return usage
+        return result
 
-        except Exception as e:
-            logger.error(f"Failed to record token usage: {e}")
-            db.session.rollback()
-            return None
-
-    def get_monthly_usage(self, user_id: int, year: int = None, month: int = None) -> int:
-        """Get total tokens used by a user in a given month."""
-        if year is None:
-            year = date.today().year
-        if month is None:
-            month = date.today().month
-
-        result = db.session.query(func.sum(TokenUsage.total_tokens)).filter(
-            TokenUsage.user_id == user_id,
-            extract('year', TokenUsage.date) == year,
-            extract('month', TokenUsage.date) == month
-        ).scalar()
-
-        return result or 0
-
-    def get_monthly_cost(self, user_id: int, year: int = None, month: int = None) -> float:
-        """Get total cost for a user in a given month."""
-        if year is None:
-            year = date.today().year
-        if month is None:
-            month = date.today().month
-
-        result = db.session.query(func.sum(TokenUsage.cost)).filter(
-            TokenUsage.user_id == user_id,
-            extract('year', TokenUsage.date) == year,
-            extract('month', TokenUsage.date) == month
-        ).scalar()
-
-        return result or 0.0
-
-    def check_budget(self, user_id: int) -> Tuple[bool, float, Optional[str]]:
-        """
-        Check if user is within budget.
-
-        Returns:
-            (can_proceed, usage_percentage, message)
-            - can_proceed: False if hard cap (100%) reached
-            - usage_percentage: 0-100+
-            - message: Warning/error message if applicable
-        """
-        try:
-            user = db.session.get(User, user_id)
-            if not user or not user.monthly_token_budget:
-                return (True, 0, None)  # No budget = unlimited
-
-            current_usage = self.get_monthly_usage(user_id)
-            budget = user.monthly_token_budget
-            percentage = (current_usage / budget) * 100
-
-            # In the user's interface language: the exceeded message is
-            # shown to them as the error of the blocked request.
-            language = user.ui_language
-            if percentage >= 100:
-                return (False, percentage, translate(
-                    'server.budget.tokenExceeded', language,
-                    percent=format_percent(percentage, language)))
-            elif percentage >= 80:
-                return (True, percentage, translate(
-                    'server.budget.tokenWarning', language,
-                    percent=format_percent(percentage, language)))
-            else:
-                return (True, percentage, None)
-
-        except Exception as e:
-            logger.error(f"Failed to check budget for user {user_id}: {e}")
-            # Fail open - allow the request if we can't check
-            return (True, 0, None)
+    # The month's usage against the budget, and the budget check, are
+    # src/services/budget.py (usage_summary, enforce_budget).
 
     def get_daily_stats(self, days: int = 30, user_id: int = None) -> List[Dict]:
         """Get daily token usage for charts.
@@ -318,36 +225,6 @@ class TokenTracker:
             })
             y, m = (y, m - 1) if m > 1 else (y - 1, 12)
         return list(reversed(out))
-
-    def get_user_stats(self) -> List[Dict]:
-        """Get per-user token usage breakdown for current month."""
-        today = date.today()
-
-        results = db.session.query(
-            User.id,
-            User.username,
-            User.monthly_token_budget,
-            func.sum(TokenUsage.total_tokens).label('usage'),
-            func.sum(TokenUsage.cost).label('cost')
-        ).outerjoin(
-            TokenUsage,
-            (User.id == TokenUsage.user_id) &
-            (extract('year', TokenUsage.date) == today.year) &
-            (extract('month', TokenUsage.date) == today.month)
-        ).group_by(User.id).all()
-
-        return [
-            {
-                'user_id': r.id,
-                'username': r.username,
-                'monthly_budget': r.monthly_token_budget,
-                'current_usage': r.usage or 0,
-                'cost': r.cost or 0,
-                'percentage': ((r.usage or 0) / r.monthly_token_budget * 100)
-                              if r.monthly_token_budget else 0
-            }
-            for r in results
-        ]
 
     def get_today_usage(self, user_id: int = None) -> Dict:
         """Get today's token usage, split into LLM and embedding buckets."""

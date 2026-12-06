@@ -257,32 +257,31 @@ def test_format_percent_follows_the_language(lang, percent):
     assert format_percent(100, lang) == percent.replace('85,3', '100').replace('85.3', '100')
 
 
-def _budget(tracker, uid, used, budget_field, budget):
+def _budget(kind, uid, used, budget_field, budget):
+    from src.services import budget as owner
     with app.app_context():
         u = db.session.get(User, uid)
         setattr(u, budget_field, budget)
         db.session.commit()
-        with mock.patch.object(tracker, 'get_monthly_usage', return_value=used):
-            return tracker.check_budget(uid)
+        with mock.patch.object(owner, 'monthly_used', return_value=used):
+            return owner.check_budget(uid, kind)
 
 
 def test_token_budget_messages_use_the_users_language(make_user):
-    from src.services.token_tracking import token_tracker
     de, en = make_user('de'), make_user(None)
-    assert _budget(token_tracker, de, 1200, 'monthly_token_budget', 1000) == (
+    assert _budget('tokens', de, 1200, 'monthly_token_budget', 1000) == (
         False, 120.0, 'Monatliches Token-Budget aufgebraucht (120\xa0%). '
         'Bitten Sie Ihren Administrator um mehr.')
-    assert _budget(token_tracker, en, 853, 'monthly_token_budget', 1000) == (
+    assert _budget('tokens', en, 853, 'monthly_token_budget', 1000) == (
         True, 85.3, '85.3% of your monthly token budget used.')
-    assert _budget(token_tracker, en, 100, 'monthly_token_budget', 1000) == (True, 10.0, None)
+    assert _budget('tokens', en, 100, 'monthly_token_budget', 1000) == (True, 10.0, None)
 
 
 def test_transcription_budget_messages_use_the_users_language(make_user):
-    from src.services.transcription_tracking import transcription_tracker
     ru, en = make_user('ru'), make_user('en')
-    can, _, msg = _budget(transcription_tracker, ru, 90 * 60, 'monthly_transcription_budget', 60 * 60)
+    can, _, msg = _budget('transcription', ru, 90 * 60, 'monthly_transcription_budget', 60 * 60)
     assert not can and msg.startswith('Месячный бюджет транскрипции исчерпан (90/60 мин).')
-    assert _budget(transcription_tracker, en, 54 * 60, 'monthly_transcription_budget', 60 * 60)[2] == (
+    assert _budget('transcription', en, 54 * 60, 'monthly_transcription_budget', 60 * 60)[2] == (
         '90% of your monthly transcription budget used.')
 
 
@@ -386,3 +385,40 @@ def test_lazy_translation_resolves_when_used():
         assert text % {'min': 2, 'max': 20, 'length': 1} == str(text)
     with app.test_request_context('/'):
         assert str(text) == 'Username must be between 2 and 20 characters long.'
+
+
+# ---------------------------------------------------------------------------
+# The trim block on New recording is translated in every catalog (#760).
+# ---------------------------------------------------------------------------
+
+TRIM_KEYS = ['trimToggle', 'trimStart', 'trimEnd', 'trimKept', 'trimPreview', 'trimPreviewFailed']
+NON_ENGLISH = ['de', 'es', 'fr', 'ru', 'zh', 'pt-BR']
+
+
+def _upload_catalog(lang):
+    import json
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           'static', 'locales', f'{lang}.json'), encoding='utf-8') as f:
+        return json.load(f)['upload']
+
+
+@pytest.mark.parametrize('lang', NON_ENGLISH)
+def test_upload_trim_labels_are_not_english(lang):
+    catalog, en = _upload_catalog(lang), _upload_catalog('en')
+    for key in ('trimToggle', 'trimKept', 'trimPreviewFailed'):
+        assert catalog[key] != en[key], f'{lang} upload.{key} is English'
+
+
+@pytest.mark.parametrize('lang', NON_ENGLISH)
+def test_upload_trim_labels_match_english_only_for_german_start(lang):
+    catalog, en = _upload_catalog(lang), _upload_catalog('en')
+    same = {key for key in ('trimStart', 'trimEnd', 'trimPreview') if catalog[key] == en[key]}
+    assert same <= ({'trimStart'} if lang == 'de' else set()), f'{lang}: {same}'
+    assert catalog['trimKept'].count('{{kept}}') == 1
+    assert catalog['trimKept'].count('{{total}}') == 1
+    assert all(isinstance(catalog[key], str) and catalog[key].strip() for key in TRIM_KEYS)
+
+
+@pytest.mark.parametrize('lang', NON_ENGLISH)
+def test_upload_invalid_file_type_differs_from_english(lang):
+    assert _upload_catalog(lang)['invalidFileType'] != _upload_catalog('en')['invalidFileType']

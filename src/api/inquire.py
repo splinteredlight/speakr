@@ -13,14 +13,16 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 from flask_login import login_required, current_user
 
 from src.database import db
-from src.models import *
-from src.utils import *
+from src.models import (Folder, GroupMembership, InquireSession, Recording,
+                        SystemSetting, Tag)
 from src.utils.localization import translate, api_error
 from src.utils.assistant_limits import checked_history, checked_question, history_trimmed_event
 from src.utils.error_text import log_failure, user_error_text
 from src.utils.speaker_labels import real_speaker_names
 from src.services.assistant_events import FilterError, checked_filters, filters_from_request
-from src.services.embeddings import get_accessible_recording_ids, semantic_search_chunks, EMBEDDINGS_AVAILABLE
+from src.services.embeddings import (get_accessible_recording_ids, semantic_search_chunks,
+                                     semantic_search_chunks_many, EMBEDDINGS_AVAILABLE,
+                                     SEARCH_MODE_KEYWORD, search_mode_of)
 from src.services import llm_config
 from src.services.llm import call_chat_completion, get_chat_config, process_streaming_with_thinking, TokenBudgetExceeded
 from src.services.thinking_filter import ThinkingFilter
@@ -39,15 +41,13 @@ INQUIRE_SEARCH_MAX_TOP_K = 50
 INQUIRE_SESSION_NAME_MAX_CHARS = 200
 
 # Global helpers (will be injected from app)
-has_recording_access = None
 bcrypt = None
 csrf = None
 limiter = None
 
 def init_inquire_helpers(**kwargs):
     """Initialize helper functions and extensions from app."""
-    global has_recording_access, bcrypt, csrf, limiter
-    has_recording_access = kwargs.get('has_recording_access')
+    global bcrypt, csrf, limiter
     bcrypt = kwargs.get('bcrypt')
     csrf = kwargs.get('csrf')
     limiter = kwargs.get('limiter')
@@ -188,22 +188,50 @@ def inquire_search():
         if not 1 <= top_k <= INQUIRE_SEARCH_MAX_TOP_K:
             return jsonify(api_error('invalid_top_k', max=INQUIRE_SEARCH_MAX_TOP_K)), 400
         chunk_results = semantic_search_chunks(current_user.id, query, filters, top_k)
-        
-        # Format results
+        search_mode, degraded_reason = search_mode_of(chunk_results)
+        keyword = search_mode == SEARCH_MODE_KEYWORD
+
+        # Format results. A keyword search (the embeddings are unavailable)
+        # scores by matched query words: that ratio is keyword_score, never
+        # similarity (#723).
         results = []
-        for chunk, similarity in chunk_results:
+        for chunk, score in chunk_results:
             result = chunk.to_dict()
-            result['similarity'] = similarity
+            result['keyword_score' if keyword else 'similarity'] = score
             result['recording_title'] = chunk.recording.title
             result['recording_meeting_date'] = chunk.recording.meeting_date.isoformat() if chunk.recording.meeting_date else None
             results.append(result)
-        
-        return jsonify({'results': results})
+
+        body = {'results': results, 'search_mode': search_mode}
+        if keyword:
+            body['degraded_reason'] = degraded_reason
+        return jsonify(body)
 
     except Exception as e:
         log_failure(current_app.logger, 'error', "Error in inquire search", e)
         return jsonify(api_error('unexpected_error')), 500
 
+
+
+def _deduped_search_queries(user_message, enriched_terms, limit=3):
+    """The user's question first, then up to `limit` enrichment terms, without repeats.
+
+    A blank term, or one equal to a term already kept ignoring case and
+    surrounding spaces, would only search the same corpus for the same text,
+    so it is dropped rather than searched again.
+    """
+    queries = [user_message]
+    seen = {user_message.strip().casefold()} if isinstance(user_message, str) else set()
+    for term in enriched_terms[:limit]:
+        if not isinstance(term, str):
+            continue
+        term = term.strip()
+        key = term.casefold()
+        if not term or key in seen:
+            continue
+        seen.add(key)
+        queries.append(term)
+    return queries
 
 
 def inquire_stream(user, data, mode='auto', tool_names=None):
@@ -248,6 +276,10 @@ def inquire_stream(user, data, mode='auto', tool_names=None):
         """Helper to create SSE status updates"""
         return f"data: {json.dumps({'status': status, 'message': message})}\n\n"
     
+    # The filters of the request: speaker names found in the question narrow
+    # the search below, not the recordings a direct read may reach.
+    scope_filters = filters
+
     def generate_enhanced_chat():
         # Explicitly reference outer scope variables
         nonlocal user_id, user_name, user_title, user_company, user_output_language, data, filters
@@ -416,7 +448,7 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
                 app.logger.debug(f"Enriched search terms: {enriched_terms}")
                 
                 # Combine original query with enriched terms for search
-                search_queries = [user_message] + enriched_terms[:3]  # Use original + top 3 enriched terms
+                search_queries = _deduped_search_queries(user_message, enriched_terms)
                 
             except Exception as e:
                 log_failure(app.logger, 'warning', "Query enrichment failed, using original query", e)
@@ -427,13 +459,25 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
             
             all_chunks = []
             seen_chunk_ids = set()
-            
-            for query in search_queries:
+            # Set when any search of this answer fell back to keyword
+            # matching (#723): the browser shows a notice, and the scores
+            # in the context are named keyword matches.
+            keyword_reasons = []
+
+            def search_many(queries, search_filters, top_k):
+                # One embedding request and one scan of the chunk table for
+                # all queries; the results stay one batch per query.
                 with app.app_context():
-                    chunk_results = semantic_search_chunks(user_id, query, filters, 8)
-                    app.logger.info(f"Search query ({len(query)} characters) returned {len(chunk_results)} chunks")
-                    app.logger.debug(f"Search query '{query}' returned {len(chunk_results)} chunks")
-                
+                    return semantic_search_chunks_many(user_id, queries, search_filters, top_k)
+
+            search_batches = search_many(search_queries, filters, 8)
+            for query, chunk_results in zip(search_queries, search_batches):
+                mode, reason = search_mode_of(chunk_results)
+                if mode == SEARCH_MODE_KEYWORD:
+                    keyword_reasons.append(reason)
+                app.logger.info(f"Search query ({len(query)} characters) returned {len(chunk_results)} chunks")
+                app.logger.debug(f"Search query '{query}' returned {len(chunk_results)} chunks")
+
                 for chunk, similarity in chunk_results:
                     if chunk and chunk.id not in seen_chunk_ids:
                         all_chunks.append((chunk, similarity))
@@ -490,14 +534,17 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
                     # Re-run semantic search with speaker filter
                     auto_filtered_chunks = []
                     auto_filtered_seen_ids = set()
-                    
-                    for query in search_queries:
-                        with app.app_context():
-                            auto_filtered_results = semantic_search_chunks(user_id, query, auto_filters, data.get('context_chunks', 8))
-                            app.logger.info(f"Auto-filtered search ({len(query)} characters) with {len(mentioned_speakers)} speakers returned {len(auto_filtered_results)} chunks")
-                            app.logger.debug(f"Auto-filtered search speakers: {mentioned_speakers}")
-                            app.logger.debug(f"Auto-filtered search for '{query}' returned {len(auto_filtered_results)} chunks")
-                        
+
+                    auto_filtered_batches = search_many(
+                        search_queries, auto_filters, data.get('context_chunks', 8))
+                    for query, auto_filtered_results in zip(search_queries, auto_filtered_batches):
+                        mode, reason = search_mode_of(auto_filtered_results)
+                        if mode == SEARCH_MODE_KEYWORD:
+                            keyword_reasons.append(reason)
+                        app.logger.info(f"Auto-filtered search ({len(query)} characters) with {len(mentioned_speakers)} speakers returned {len(auto_filtered_results)} chunks")
+                        app.logger.debug(f"Auto-filtered search speakers: {mentioned_speakers}")
+                        app.logger.debug(f"Auto-filtered search for '{query}' returned {len(auto_filtered_results)} chunks")
+
                         for chunk, similarity in auto_filtered_results:
                             if chunk and chunk.id not in auto_filtered_seen_ids:
                                 auto_filtered_chunks.append((chunk, similarity))
@@ -520,9 +567,11 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
                     del broader_filters['speaker_names']
                     app.logger.info("Retrying search without speaker filter...")
                     
-                    for query in search_queries:
-                        with app.app_context():
-                            chunk_results_broader = semantic_search_chunks(user_id, query, broader_filters, 6)
+                    broader_batches = search_many(search_queries, broader_filters, 6)
+                    for chunk_results_broader in broader_batches:
+                        mode, reason = search_mode_of(chunk_results_broader)
+                        if mode == SEARCH_MODE_KEYWORD:
+                            keyword_reasons.append(reason)
                         for chunk, similarity in chunk_results_broader:
                             if chunk and chunk.id not in seen_chunk_ids:
                                 all_chunks.append((chunk, similarity))
@@ -533,6 +582,10 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
                     chunk_results = all_chunks[:data.get('context_chunks', 8)]
                     app.logger.info(f"Broader search returned {len(chunk_results)} total chunks")
             
+            if keyword_reasons:
+                yield f"data: {json.dumps({'search_mode': SEARCH_MODE_KEYWORD, 'degraded_reason': keyword_reasons[0]})}\n\n"
+            score_label = 'keyword match' if keyword_reasons else 'similarity'
+
             # Build context from retrieved chunks
             yield create_status_response('contextualizing', 'Building context...')
             
@@ -601,7 +654,7 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
                     if chunk.start_time is not None and chunk.end_time is not None:
                         timing_info = f" [{chunk.start_time:.1f}s-{chunk.end_time:.1f}s]"
                     
-                    context_piece += f"{speaker_info}{chunk.content}{timing_info} (similarity: {similarity:.3f})\\n\\n"
+                    context_piece += f"{speaker_info}{chunk.content}{timing_info} ({score_label}: {similarity:.3f})\\n\\n"
                     prev_chunk_index = chunk.chunk_index
                 
                 context_pieces.append(context_piece)
@@ -617,12 +670,17 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
             # Build filter description for context
             filter_description = []
             with app.app_context():
-                if data.get('filter_tags'):
-                    tag_names = [tag.name for tag in Tag.query.filter(Tag.id.in_(data['filter_tags'])).all()]
-                    filter_description.append(f"tags: {', '.join(tag_names)}")
-                if data.get('filter_folders'):
-                    folder_names = [f.name for f in Folder.query.filter(Folder.id.in_(data['filter_folders'])).all()]
-                    filter_description.append(f"folders: {', '.join(folder_names)}")
+                # Only names of tags and folders on recordings in scope (#741)
+                if filters.get('tag_ids') or filters.get('folder_ids'):
+                    from src.services.inquire_agent import resolve_allowed_recording_ids
+                    from src.services.library_labels import filter_label_names
+                    tag_names, folder_names = filter_label_names(
+                        user_id, resolve_allowed_recording_ids(user_id, filters),
+                        filters.get('tag_ids'), filters.get('folder_ids'))
+                    if filters.get('tag_ids'):
+                        filter_description.append(f"tags: {', '.join(tag_names)}")
+                    if filters.get('folder_ids'):
+                        filter_description.append(f"folders: {', '.join(folder_names)}")
             if data.get('filter_speakers'):
                 filter_description.append(f"speakers: {', '.join(data['filter_speakers'])}")
             if data.get('filter_date_from') or data.get('filter_date_to'):
@@ -657,7 +715,7 @@ Respond with only a JSON array of strings: ["term1", "term2", ...]"""
             
             system_prompt = f"""{assistant_identity(assistant_name, user_name, user_title, user_company)} {language_instruction}
 
-You are analyzing transcriptions from multiple recordings{filter_text}. The following context has been retrieved based on semantic similarity to the user's question:
+You are analyzing transcriptions from multiple recordings{filter_text}. The following context has been retrieved {'by a keyword search (semantic search is unavailable) for' if keyword_reasons else 'based on semantic similarity to'} the user's question:
 
 <<start context>>
 {context_text}
@@ -742,8 +800,14 @@ Order your response with notes from the most recent meetings first. Always use p
                                 yield create_status_response('fetching', f'Retrieving full transcript for recording {recording_id}...')
                                 
                                 with app.app_context():
-                                    recording = db.session.get(Recording, recording_id)
-                                    if recording and recording.user_id == user_id and recording.transcription:
+                                    # Only a recording of the filtered scope, as in search (#742).
+                                    # The scope holds the recordings the user may see
+                                    # (recording_access), shared ones included, as for
+                                    # Ambrose's get_transcript.
+                                    from src.services.inquire_agent import resolve_allowed_recording_ids
+                                    in_scope = recording_id in resolve_allowed_recording_ids(user_id, scope_filters)
+                                    recording = db.session.get(Recording, recording_id) if in_scope else None
+                                    if recording and recording.transcription:
                                         # Apply transcript length limit
                                         if transcript_limit == -1:
                                             full_transcript = recording.transcription
@@ -1135,7 +1199,8 @@ def get_available_filters():
         # Folders (#428): the user's own and those of their groups, when the
         # feature is on
         folders = []
-        if SystemSetting.get_setting('enable_folders', False):
+        from src.services.folder_assign import folders_enabled
+        if folders_enabled():
             folders = Folder.query.filter_by(user_id=current_user.id, group_id=None).all()
             if group_ids:
                 folders += Folder.query.filter(Folder.group_id.in_(group_ids)).all()
@@ -1155,10 +1220,5 @@ def get_available_filters():
         return internal_error(e)
 
 
-from src.utils.system_settings import apply_hot_settings
-_SYSTEM_SETTING_MAP = {
-    "ENABLE_AUTO_DELETION": ("enable_auto_deletion", "ENABLE_AUTO_DELETION", False),
-    "USERS_CAN_DELETE": ("users_can_delete", "USERS_CAN_DELETE", True),
-    "ENABLE_INTERNAL_SHARING": ("enable_internal_sharing", "ENABLE_INTERNAL_SHARING", False),
-}
-_self, __getattr__ = apply_hot_settings(__name__, _SYSTEM_SETTING_MAP)
+from src.utils.system_settings import module_attributes
+_self, __getattr__ = module_attributes(__name__, 'ENABLE_AUTO_DELETION', 'ENABLE_INTERNAL_SHARING')

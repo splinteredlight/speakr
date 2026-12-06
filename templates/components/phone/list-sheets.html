@@ -19,25 +19,12 @@
     </a>
     {% endif %}
     {% if current_user.is_authenticated %}
-    <button type="button" class="ph-row" data-notifications-toggle data-phone-menu-item="notifications" @click="toggleNotifications"
+    <button v-if="activeCount > 0" type="button" class="ph-row" data-notifications-toggle data-phone-menu-item="notifications" @click="toggleNotifications"
             :aria-expanded="isNotificationsOpen ? 'true' : 'false'">
         <i class="fas fa-bell" aria-hidden="true"></i><span class="ph-row__label" v-text="t('nav.notifications')"></span>
         <span v-if="unreadCount > 0" class="ph-row__val"><span class="ph-pill ph-pill--alert" v-text="unreadCount > 9 ? '9+' : unreadCount"></span></span>
     </button>
-    <div v-if="isNotificationsOpen" data-notifications-panel class="ph-notes">
-        <p v-if="notifications.length === 0" class="ph-notes__empty" v-text="t('notifications.empty')"></p>
-        <div v-for="n in notifications" :key="n.id" class="ph-notes__item">
-            <i class="fas" aria-hidden="true"
-               :class="n.level === 'error' ? 'fa-circle-exclamation text-red-500' : (n.level === 'warning' ? 'fa-triangle-exclamation text-amber-500' : 'fa-circle-info text-[var(--text-accent)]')"></i>
-            <div class="flex-1 min-w-0">
-                <p class="break-words" v-text="notificationText(n)"></p>
-                <a v-if="n.link" :href="n.link" class="text-[var(--text-accent)]" v-text="t('notifications.view')"></a>
-            </div>
-            <button type="button" class="ph-ib" @click.stop="dismissNotification(n.id)" :aria-label="t('notifications.dismiss')" :title="t('notifications.dismiss')">
-                <i class="fas fa-xmark" aria-hidden="true"></i>
-            </button>
-        </div>
-    </div>
+    {% with phone = true %}{% include 'components/shared/notification-list.html' %}{% endwith %}
     <button type="button" class="ph-row" data-phone-menu-item="shares" @click="closePhoneSheet(); openSharesList()">
         <i class="fas fa-share-alt" aria-hidden="true"></i><span class="ph-row__label" v-text="t('modal.sharedTranscripts')"></span>
     </button>
@@ -122,7 +109,7 @@
         </div>
 
         <div class="ph-group" v-text="t('tags.filterByTag')"></div>
-        <div v-if="availableTags.length > 5" class="ph-search ph-search--inline">
+        <div v-if="showsTagFilterSearch" class="ph-search ph-search--inline">
             <i class="fas fa-search" aria-hidden="true"></i>
             <input v-model="filterTagSearch" type="search" autocomplete="off" :placeholder="t('tags.searchTags')" :aria-label="t('tags.searchTags')">
         </div>
@@ -139,7 +126,7 @@
 
         <template v-if="availableSpeakers.length > 0">
             <div class="ph-group" v-text="t('speakers.filterBySpeaker')"></div>
-            <div v-if="availableSpeakers.length > 5" class="ph-search ph-search--inline">
+            <div v-if="showsSpeakerFilterSearch" class="ph-search ph-search--inline">
                 <i class="fas fa-search" aria-hidden="true"></i>
                 <input v-model="filterSpeakerSearch" type="search" autocomplete="off" :placeholder="t('speakers.searchSpeakers')" :aria-label="t('speakers.searchSpeakers')">
             </div>
@@ -160,8 +147,8 @@
                     :aria-pressed="filterDatePreset === preset.value ? 'true' : 'false'" v-text="preset.label"></button>
         </div>
         <div class="ph-fsheet__dates">
-            <input v-model="filterDateRange.start" @change="filterDatePreset = ''" type="date" min="1900-01-01" max="2100-12-31" class="field" :aria-label="t('form.dateFrom')">
-            <input v-model="filterDateRange.end" @change="filterDatePreset = ''" type="date" min="1900-01-01" max="2100-12-31" class="field" :aria-label="t('form.dateTo')">
+            <input v-model="filterDateRange.start" @change="filterDatePreset = ''" type="date" min="1800-01-01" max="2100-12-31" class="field" :aria-label="t('form.dateFrom')">
+            <input v-model="filterDateRange.end" @change="filterDatePreset = ''" type="date" min="1800-01-01" max="2100-12-31" class="field" :aria-label="t('form.dateTo')">
         </div>
         <p v-if="dateRangeInvalid" class="date-filter-note" role="status" v-text="t('sidebar.dateNotApplied')"></p>
 

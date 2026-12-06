@@ -1,0 +1,232 @@
+"""Putting tags on a recording and taking them off: the one owner of the
+rules and of the rows.
+
+Every path that adds a tag to a recording goes through this module: the web
+routes (single add and bulk add), API v1 (POST and PUT on a recording's
+tags, the batch PATCH, uploads), form uploads and the folder watch, joined
+upload parts, recording sessions (stitch) and merges. Every path that takes
+a tag off one goes through it too: the web routes (single remove and bulk
+remove) and API v1 (DELETE and PUT on a recording's tags, the batch PATCH).
+Deleting a whole recording or a whole tag removes its rows by cascade.
+
+- tag_use_error: whether a user may use a tag at all (a personal tag of
+  their own, or a tag of a group they belong to).
+- tag_apply_error: whether a user may put a tag on one recording. A
+  personal tag needs view access to the recording; a group tag needs the
+  group rule of group_tag_apply_error (membership, the recording's owner or
+  a group admin, edit access; #578, #579).
+- share_scope_refusal: the 403 for an API token without the share scope
+  when the tags would share the recording, now or when processing
+  completes (mailr spec section 8).
+- tag_remove_error: whether a user may take a tag off one recording, the
+  rule of tag_apply_error with one exception: a personal tag by its owner
+  with view access, a group tag by the group rule, and any group tag by the
+  recording's owner, member of the group or not. A group tag can share the
+  owner's recording with a group the owner is not in, and the owner may
+  always end that.
+- attach_tags: the only writer of new RecordingTag rows. It appends after the
+  recording's last tag, sets added_at, skips tags already on the recording
+  and applies the group-tag shares (src/services/tag_sharing.py). A
+  recording that is not completed yet gets those shares when processing
+  completes (apply_team_tag_auto_shares in src/tasks/processing.py).
+- detach_tags: the only remover of single RecordingTag rows. It ends the
+  shares the removed tags gave, unless another reason still gives them
+  (drop_stale_auto_shares in src/services/auto_shares.py).
+
+Callers check the rules first and keep their own response codes; attach_tags
+and detach_tags check nothing.
+"""
+
+import logging
+from datetime import datetime
+
+from sqlalchemy import func
+
+from src.services.recording_access import VIEW, can, is_owner
+from src.database import db
+
+logger = logging.getLogger(__name__)
+
+
+def tag_use_error(user_id, tag):
+    """Why the user with user_id may not use tag on any recording, as an error key, or None."""
+    from src.models import GroupMembership
+    if tag is None:
+        return 'tag_not_found'
+    if tag.group_id:
+        member = GroupMembership.query.filter_by(group_id=tag.group_id, user_id=user_id).first()
+        return None if member else 'tag_access_denied'
+    return None if tag.user_id == user_id else 'personal_tag_apply_own_only'
+
+
+def tag_apply_error(user, recording, tag):
+    """Why user may not put tag on recording, as an error key, or None.
+
+    Keys: tag_not_found, tag_access_denied, personal_tag_apply_own_only,
+    group_tag_apply_restricted, group_tag_apply_denied and, for a personal
+    tag on a recording the user cannot see, recording_not_found.
+    Access to the recording is recording_access's.
+    """
+    from src.services.tag_sharing import group_tag_apply_error
+    error = tag_use_error(user.id, tag)
+    if error:
+        return error
+    if tag.group_id:
+        return group_tag_apply_error(recording, tag.group_id, user)
+    if not can(user, recording, VIEW):
+        return 'recording_not_found'
+    return None
+
+
+REMOVE_ERRORS = {
+    'personal_tag_apply_own_only': 'personal_tag_remove_own_only',
+    'group_tag_apply_restricted': 'group_tag_remove_restricted',
+    'group_tag_apply_denied': 'group_tag_remove_denied',
+}
+
+
+def tag_remove_error(user, recording, tag):
+    """Why user may not take tag off recording, as an error key, or None.
+
+    The rule of tag_apply_error, so a user takes off the tags the user may
+    put on: a personal tag by its owner with view access, a group tag by a
+    member who owns the recording or administers the group, with edit
+    access. One exception: the recording's owner takes off any group tag,
+    also of a group the owner is not in, since such a tag shares the
+    owner's recording with that group. Another user's personal tag stays
+    its owner's to remove. Keys: tag_not_found, tag_access_denied,
+    personal_tag_remove_own_only, group_tag_remove_restricted,
+    group_tag_remove_denied and recording_not_found.
+    """
+    if tag is not None and tag.group_id and is_owner(recording, user):
+        return None
+    error = tag_apply_error(user, recording, tag)
+    return REMOVE_ERRORS.get(error, error)
+
+
+def tags_that_share(tags, *, recording=None, owner_id=None, sharing_enabled=None):
+    """The tags among tags that would share the recording with someone.
+
+    With recording, tags already on it are left out, and a recording still
+    processing counts as completed (its shares come when processing
+    completes). Without recording (an upload not stored yet), owner_id is
+    the owner the recording will have.
+    """
+    from src.models import RecordingTag
+    from src.services.tag_sharing import group_share_members, share_targets
+    present = set()
+    if recording is not None and recording.id is not None:
+        present = {tag_id for (tag_id,) in db.session.query(RecordingTag.tag_id)
+                   .filter(RecordingTag.recording_id == recording.id)}
+    sharing = []
+    for tag in tags:
+        if tag is None or tag.id in present:
+            continue
+        if recording is not None:
+            targets = share_targets(recording, tag, require_completed=False, sharing_enabled=sharing_enabled)
+        else:
+            targets = [m for m in group_share_members(tag, sharing_enabled=sharing_enabled)
+                       if m.user_id != owner_id]
+        if targets:
+            sharing.append(tag)
+    return sharing
+
+
+def share_scope_refusal(tags, *, recording=None, owner_id=None, sharing_enabled=None):
+    """The 403 insufficient_scope response when the request's API token lacks
+    the share scope and one of tags would share the recording, else None.
+
+    Session requests and full-access tokens always pass. Nothing has been
+    changed when the caller returns the refusal.
+    """
+    from src.utils.token_auth import current_api_token, scope_error_response
+    token = current_api_token()
+    if token is None or token.scope_set is None or 'share' in token.scope_set:
+        return None
+    if tags_that_share(tags, recording=recording, owner_id=owner_id, sharing_enabled=sharing_enabled):
+        return scope_error_response({'share'}, token)
+    return None
+
+
+def _merge_tag_default_participants(recording, tag):
+    """Fork addition, called by attach_tags for every tag it adds.
+
+    Merge a tag's default participants into a recording's participants list.
+
+    Append + dedupe (case-insensitive), order-preserving; never removes existing
+    names. Respects the Recording.participants String(500) column cap. Mutates
+    recording.participants in place; the caller is responsible for committing.
+    No-op when the tag has no default_participants. Calling this once per tag
+    accumulates and dedupes across multiple tags, because each call reads the
+    recording's current participants.
+    """
+    if not tag.default_participants:
+        return
+    existing = [p.strip() for p in (recording.participants or '').split(',') if p.strip()]
+    seen = {p.lower() for p in existing}
+    for name in (n.strip() for n in tag.default_participants.split(',')):
+        if not name or name.lower() in seen:
+            continue
+        # Respect the Recording.participants String(500) column cap
+        if len(', '.join(existing + [name])) > 500:
+            logger.warning(
+                f"Recording {recording.id}: skipping default participant '{name}' from "
+                f"tag '{tag.name}' (would exceed the 500-char participants limit)"
+            )
+            break
+        existing.append(name)
+        seen.add(name.lower())
+    recording.participants = ', '.join(existing)
+
+
+def attach_tags(recording, tags, *, sharing_enabled=None):
+    """Put tags on recording in the given order, after its last tag (no commit).
+
+    A tag already on the recording, or repeated in tags, is skipped. Each new
+    row gets added_at, and a group tag shares the recording as
+    apply_tag_shares says. Returns the tags added. sharing_enabled is the
+    caller's ENABLE_INTERNAL_SHARING (None reads src.app's).
+    """
+    from src.models import RecordingTag
+    from src.services.tag_sharing import apply_tag_shares
+    present = {tag_id for (tag_id,) in db.session.query(RecordingTag.tag_id)
+               .filter(RecordingTag.recording_id == recording.id)}
+    order = db.session.query(func.max(RecordingTag.order)).filter(
+        RecordingTag.recording_id == recording.id).scalar() or 0
+    now = datetime.utcnow()
+    added = []
+    for tag in tags:
+        if tag is None or tag.id in present:
+            continue
+        present.add(tag.id)
+        order += 1
+        db.session.add(RecordingTag(recording_id=recording.id, tag_id=tag.id, order=order, added_at=now))
+        apply_tag_shares(recording, tag, sharing_enabled=sharing_enabled)
+        # Fork: the tag's default participants join the recording's
+        _merge_tag_default_participants(recording, tag)
+        added.append(tag)
+    return added
+
+
+def detach_tags(recording, tags):
+    """Take tags off recording (no commit); returns the tags taken off.
+
+    A tag not on the recording is skipped. The shares a removed tag gave end,
+    unless another group tag or the recording's group folder still gives
+    them (#570, #582). The rows are deleted through the session, so the
+    change counts as a change of the recording's tags (updated_at and the
+    recording.updated webhook).
+    """
+    from src.models import RecordingTag
+    from src.services.auto_shares import drop_stale_auto_shares
+    wanted = {tag.id: tag for tag in tags if tag is not None}
+    if not wanted:
+        return []
+    rows = RecordingTag.query.filter(RecordingTag.recording_id == recording.id,
+                                     RecordingTag.tag_id.in_(list(wanted))).all()
+    for row in rows:
+        db.session.delete(row)
+    if rows:
+        drop_stale_auto_shares(recording_ids=[recording.id])
+    removed = {row.tag_id for row in rows}
+    return [tag for tag_id, tag in wanted.items() if tag_id in removed]

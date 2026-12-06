@@ -878,7 +878,7 @@ A selection is carried as the id of the entry. A plain model name such as `whisp
 The override is propagated to the connector via the `model` field on `TranscriptionRequest`. Connectors that key on a model name (OpenAI Whisper / Transcribe, Mistral, VibeVoice) honor it directly. The `asr_endpoint` connector forwards the override as a `model=` query parameter; the [whisperx-asr-service](https://github.com/murtaza-nasir/whisperx-asr-service) fork uses it to switch the loaded Whisper model on demand, while the upstream `ahmetoner/whisper-asr-webservice` ignores unknown query parameters, so the override is safe in either case.
 
 !!! note "audio.cpp servers"
-    The **audio.cpp server** connector is used with the `audiocpp_server` of [audio.cpp](https://github.com/0xShug0/audio.cpp). The server address and a **Model name** are required; the model name is the `id` of a transcription model in the server's config. With **Discover models**, the ids listed at `/v1/models` of the server are shown, transcription and speech models alike. No key field is shown, since the server has no authentication. Each recording is sent as mono 16 kHz WAV to `/v1/audio/transcriptions/details` with the selected language. When the model assigns speaker labels (VibeVoice ASR, Nemotron 3 Diarization), the speaker turns are stored with the speakers `SPEAKER_00`, `SPEAKER_01` and so on; otherwise, the transcript is stored as plain text. When **Model assigns speaker labels** is turned on, the speaker options are shown in the upload form; no diarization or speaker count option is accepted by audio.cpp. With **Longest audio per request**, longer recordings are split into chunks for a model with a duration limit; at 0, every recording is sent whole. In the environment, set `TRANSCRIPTION_CONNECTOR=audiocpp` with `TRANSCRIPTION_BASE_URL`, `TRANSCRIPTION_MODEL`, and optionally `ASR_DIARIZE`, `ASR_TIMEOUT` and `AUDIOCPP_MAX_DURATION_SECONDS`.
+    The **audio.cpp server** connector is used with the `audiocpp_server` of [audio.cpp](https://github.com/0xShug0/audio.cpp). The server address and a **Model name** are required; the model name is the `id` of a transcription model in the server's config. With **Discover models**, the ids listed at `/v1/models` of the server are shown, transcription and speech models alike. The **API key** is optional: audio.cpp has no authentication of its own, but a proxy in front of it (LocalAI, llama-swap) may check a key. When a key is set, it is sent as a Bearer token with transcription and model discovery requests. Each recording is sent as mono 16 kHz WAV to `/v1/audio/transcriptions/details` with the selected language. When the model assigns speaker labels (VibeVoice ASR, Nemotron 3 Diarization), the speaker turns are stored with the speakers `SPEAKER_00`, `SPEAKER_01` and so on; otherwise, the transcript is stored as plain text. When **Model assigns speaker labels** is turned on, the speaker options are shown in the upload form; no diarization or speaker count option is accepted by audio.cpp. With **Longest audio per request**, longer recordings are split into chunks for a model with a duration limit; at 0, every recording is sent whole. In the environment, set `TRANSCRIPTION_CONNECTOR=audiocpp` with `TRANSCRIPTION_BASE_URL`, `TRANSCRIPTION_MODEL`, and optionally `TRANSCRIPTION_API_KEY`, `ASR_DIARIZE`, `ASR_TIMEOUT` and `AUDIOCPP_MAX_DURATION_SECONDS`.
 
 Labels are shown verbatim, in every UI language. Model identifiers are brand names (Whisper, GPT-4o, VibeVoice) and are not translated; write the label in the language your users read.
 
@@ -886,7 +886,7 @@ The Docker/`.env` list from earlier releases, `TRANSCRIPTION_MODELS_AVAILABLE` w
 
 ## Configurable Embedding Model
 
-Speakr's Inquire mode (semantic search) uses [sentence-transformers](https://www.sbert.net/) to embed transcript chunks locally by default. The default model is `all-MiniLM-L6-v2` (384-dim vectors), which is fast, small, and sufficient for most use cases.
+Ask Ambrose (semantic search) uses [sentence-transformers](https://www.sbert.net/) to embed transcript chunks locally by default. The default model is `all-MiniLM-L6-v2` (384-dim vectors), which is fast, small, and sufficient for most use cases.
 
 To use a different local model, set:
 
@@ -943,6 +943,23 @@ and search queries are sent to Voyage for embedding. If Voyage refuses the
 configured dimension, indexing fails and searches use text search until the
 setting is corrected.
 
+When the embeddings endpoint fails after its retries, Speakr skips it for a
+cooldown and searches use keyword matching in the meantime. The answer in
+Inquire and Ask Ambrose then shows a short notice, and `POST
+/api/inquire/search` returns `"search_mode": "keyword"` with keyword scores in
+`keyword_score` in place of `similarity`. The log has a warning for each skipped
+call. The settings:
+
+```bash
+EMBEDDING_API_MAX_RETRIES=3          # attempts per embeddings request
+EMBEDDING_API_BACKOFF_SECONDS=1.5    # base delay between attempts
+EMBEDDING_API_COOLDOWN_SECONDS=30    # seconds without calls after the last attempt fails
+EMBEDDING_API_BATCH_SIZE=96          # inputs per request
+```
+
+The cooldown applies to each worker process on its own. A provider that is back
+is used again when the cooldown of that process has ended.
+
 After changing embedding providers, models, or dimensions, use **Admin →
 Vector Store → Re-embed all recordings** to rebuild existing vectors. Audio does
 not need to be transcribed again.
@@ -951,7 +968,7 @@ API mode does not require sentence-transformers to be installed, so the lightwei
 
 ### Compatibility Note
 
-The active embedding identifier (provider plus model) is recorded in `system_setting` on first startup. If you later change `EMBEDDING_MODEL` or `EMBEDDING_BASE_URL`, Speakr logs a warning at startup and Inquire mode will return wrong results until you reprocess affected recordings, because chunks embedded with the previous configuration occupy a different vector space. To rebuild embeddings after a change, reprocess each recording.
+The active embedding identifier (provider plus model) is recorded in `system_setting` on first startup. If you later change `EMBEDDING_MODEL` or `EMBEDDING_BASE_URL`, Speakr logs a warning at startup and Ask Ambrose will return wrong results until you reprocess affected recordings, because chunks embedded with the previous configuration occupy a different vector space. To rebuild embeddings after a change, reprocess each recording.
 
 ## Mistral Voxtral Chunking
 

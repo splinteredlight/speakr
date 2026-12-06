@@ -17,6 +17,7 @@ to an editor.
 
 from sqlalchemy import and_, false, or_
 
+from src.services.recording_access import is_owner
 from src.database import db
 from src.models import GroupMembership, SystemSetting, Tag
 from src.utils.request_body import is_db_id
@@ -139,7 +140,7 @@ def describe_summary_prompt(recording, viewer):
     from src.config.prompts import DEFAULT_SUMMARY_PROMPT
     from src.tasks.processing import resolve_summary_prompt_detail
 
-    is_owner = recording.user_id == viewer.id
+    owns = is_owner(recording, viewer)
     prompt, source, supplier = resolve_summary_prompt_detail(recording, viewer)
 
     options = []
@@ -149,11 +150,12 @@ def describe_summary_prompt(recording, viewer):
             on_recording.add(tag.id)
             options.append(_option('tag', tag.custom_prompt.strip(), True, tag.name, tag.id,
                                    can_save=can_edit_tag(tag, viewer)))
-    folder = recording.folder
-    if is_owner and folder and _has_prompt(folder.custom_prompt):
-        folders_enabled = SystemSetting.get_setting('enable_folders', False)
+    # The folder's prompt applies, and can be edited here, while folders are on
+    from src.services.folder_assign import effective_folder
+    folder = effective_folder(recording)
+    if owns and folder and _has_prompt(folder.custom_prompt):
         options.append(_option('folder', folder.custom_prompt.strip(), True, folder.name, folder.id,
-                               can_save=bool(folders_enabled) and can_edit_folder(folder, viewer)))
+                               can_save=can_edit_folder(folder, viewer)))
 
     if _has_prompt(viewer.summary_prompt):
         options.append(_option('user', viewer.summary_prompt, False, can_save=True))
@@ -175,7 +177,7 @@ def describe_summary_prompt(recording, viewer):
         'source': source,
         'source_name': source_name,
         'source_key': source_key,
-        'is_owner': is_owner,
+        'is_owner': owns,
         # Several tag prompts are joined into one, so no single place holds it.
         'save_target': resolved['save_target'] if resolved else None,
         'start_from': options,
@@ -191,6 +193,7 @@ def save_summary_prompt(recording, viewer, target, target_id, prompt):
     Raises SummaryPromptError otherwise.
     """
     from src.models import Folder
+    from src.services.folder_assign import folders_enabled
 
     text = prompt.strip() if isinstance(prompt, str) else ''
     if not text or len(text) > MAX_PROMPT_LENGTH:
@@ -206,8 +209,8 @@ def save_summary_prompt(recording, viewer, target, target_id, prompt):
         tag.custom_prompt = text
     elif target == 'folder':
         folder = db.session.get(Folder, target_id) if is_db_id(target_id) else None
-        if (folder is None or recording.folder_id != folder.id or recording.user_id != viewer.id
-                or not SystemSetting.get_setting('enable_folders', False)
+        if (folder is None or recording.folder_id != folder.id or not is_owner(recording, viewer)
+                or not folders_enabled()
                 or not can_edit_folder(folder, viewer)):
             raise SummaryPromptError('summary_prompt_save_denied', 403)
         folder.custom_prompt = text

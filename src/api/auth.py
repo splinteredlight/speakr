@@ -27,6 +27,7 @@ from src.auth.sso import (
     get_sso_config,
     get_sso_client,
     create_or_update_sso_user,
+    record_object_id,
     resolve_userinfo,
     update_user_profile_from_claims,
 )
@@ -189,26 +190,15 @@ def registration_enabled() -> bool:
     the page never advertises a route that refuses (#479). Read per request:
     the environment can change under the test suite.
     """
-    try:
-        from src.models import SystemSetting
-        row = SystemSetting.query.filter_by(key='allow_registration').first()
-        if row is not None and row.value is not None:
-            return row.value.strip().lower() == 'true'
-    except Exception:
-        pass
-    return os.environ.get('ALLOW_REGISTRATION', 'true').strip().lower() == 'true'
+    from src.utils import system_settings
+    return bool(system_settings.get('allow_registration'))
 
 
 def registration_allowed_domains() -> list:
     """The domains in REGISTRATION_ALLOWED_DOMAINS, lowercased; empty when unset."""
-    try:
-        from src.models import SystemSetting
-        domains_env = SystemSetting.get_setting('registration_allowed_domains', os.environ.get('REGISTRATION_ALLOWED_DOMAINS', ''))
-    except Exception:
-        domains_env = os.environ.get('REGISTRATION_ALLOWED_DOMAINS', '')
-    if domains_env is None:
-        domains_env = ''
-    return [d.strip().lower() for d in domains_env.split(',') if d.strip()]
+    from src.utils import system_settings
+    domains = system_settings.get('registration_allowed_domains') or ''
+    return [d.strip().lower() for d in domains.split(',') if d.strip()]
 
 
 def is_registration_domain_allowed(email: str) -> bool:
@@ -537,6 +527,7 @@ def sso_callback():
         update_user_profile_from_claims(target_user, userinfo)
         target_user.sso_provider = cfg.get('provider_name', 'SSO')
         target_user.sso_subject = subject
+        record_object_id(target_user, userinfo)
         audit.record_in_tx('auth.sso.linked', target_user_id=target_user.id)
         db.session.commit()
         flash(translate('server.flash.ssoLinked'), 'success')
@@ -593,6 +584,7 @@ def sso_unlink():
 
     current_user.sso_provider = None
     current_user.sso_subject = None
+    current_user.sso_object_id = None
     audit.record_in_tx('auth.sso.unlinked')
     db.session.commit()
     flash(translate('server.flash.ssoUnlinked'), 'success')
@@ -817,10 +809,31 @@ def reset_password(token):
             flash(str(e), 'danger')
             return render_template('auth/reset_password.html', title='Reset Password', token=token)
 
-        # Update password
         hashed_password = bcrypt.generate_password_hash(password).decode('utf-8')
+
+        # Consume the token atomically (#739). The check above reads the token
+        # without a lock, so two submissions of one link could both pass it
+        # and both reset the password. Only the request whose conditional
+        # UPDATE still finds the stored token clears it; the other one sees
+        # no row and is turned away. PostgreSQL re-checks the condition after
+        # the first transaction commits, and SQLite runs the writes one at a
+        # time, so on both databases exactly one request matches.
+        from src.utils.token_auth import hash_token
+        consumed = User.query.filter(
+            User.id == user.id,
+            User.password_reset_token == hash_token(token),
+        ).update(
+            {User.password_reset_token: None, User.password_reset_sent_at: None,
+             User.password: hashed_password},
+            synchronize_session=False,
+        )
+        if consumed != 1:
+            db.session.rollback()
+            flash(translate('server.flash.resetLinkInvalid'), 'danger')
+            return redirect(url_for('auth.forgot_password'))
+
         user.password = hashed_password
-        user.password_reset_token = None  # Clear the token
+        user.password_reset_token = None
         user.password_reset_sent_at = None
         # Sign the account out of every browser (#437)
         user.end_all_sessions()
@@ -854,31 +867,31 @@ def _usage_limits(user):
     against its limit when one is set, for the Account page (#413). The
     numbers are in the interface language's notation (#481)."""
 
-    def row(key, label_key, icon, used, limit, fmt):
+    def row(key, label_key, icon, used, limit, fmt, level):
         pct = round(used / limit * 100, 1) if limit else None
         return {'key': key, 'label_key': label_key, 'icon': icon, 'used': fmt(used),
-                'limit': fmt(limit) if limit else None, 'percentage': pct}
+                'limit': fmt(limit) if limit else None, 'percentage': pct, 'level': level}
 
     rows = []
     try:
-        from src.services.token_tracking import token_tracker
-        rows.append(row('tokens', 'account.aiTokensMonth', 'fa-coins',
-                        int(token_tracker.get_monthly_usage(user.id) or 0), user.monthly_token_budget,
-                        lambda n: format_number(int(n))))
+        from src.services.budget import usage_summary
+        summary = usage_summary(user)
+        tokens, transcription = summary['tokens'], summary['transcription']
+        rows.append({'key': 'tokens', 'label_key': 'account.aiTokensMonth', 'icon': 'fa-coins',
+                     'used': format_number(tokens['used']),
+                     'limit': format_number(tokens['limit']) if tokens['limit'] else None,
+                     'percentage': tokens['percentage'], 'level': tokens['level']})
+        minutes = lambda n: translate('adminDashboard.statsPage.minutesShort', count=format_number(int(n)))
+        rows.append({'key': 'transcription', 'label_key': 'account.transcriptionMonth', 'icon': 'fa-microphone',
+                     'used': minutes(transcription['used_minutes']),
+                     'limit': minutes(transcription['limit_minutes']) if transcription['limit'] else None,
+                     'percentage': transcription['percentage'], 'level': transcription['level']})
     except Exception as e:
-        current_app.logger.warning(f"Could not read token usage for user {user.id}: {e}")
-    try:
-        from src.services.transcription_tracking import transcription_tracker
-        seconds = int(transcription_tracker.get_monthly_usage(user.id) or 0)
-        budget = user.monthly_transcription_budget
-        rows.append(row('transcription', 'account.transcriptionMonth', 'fa-microphone',
-                        seconds // 60, (budget // 60) if budget else None,
-                        lambda n: translate('adminDashboard.statsPage.minutesShort', count=format_number(int(n)))))
-    except Exception as e:
-        current_app.logger.warning(f"Could not read transcription usage for user {user.id}: {e}")
+        current_app.logger.warning(f"Could not read the budget usage of user {user.id}: {e}")
     storage = _storage_usage(user)
     if storage:
-        rows.append(row('storage', 'account.storage', 'fa-hdd', storage['used_bytes'], storage['quota_bytes'], format_file_size))
+        rows.append(row('storage', 'account.storage', 'fa-hdd', storage['used_bytes'], storage['quota_bytes'], format_file_size,
+                        storage.get('level')))
     return rows
 
 
@@ -1102,8 +1115,9 @@ def account():
 
     USE_ASR_ENDPOINT = os.environ.get('USE_ASR_ENDPOINT', 'false').lower() == 'true'
     USE_NEW_TRANSCRIPTION_ARCHITECTURE = os.environ.get('USE_NEW_TRANSCRIPTION_ARCHITECTURE', 'true').lower() == 'true'
-    ENABLE_AUTO_DELETION = bool(SystemSetting.get_setting('enable_auto_deletion', os.environ.get('ENABLE_AUTO_DELETION', 'false').lower() == 'true'))
-    ENABLE_INTERNAL_SHARING = bool(SystemSetting.get_setting('enable_internal_sharing', os.environ.get('ENABLE_INTERNAL_SHARING', 'false').lower() == 'true'))
+    from src.utils import system_settings
+    ENABLE_AUTO_DELETION = bool(system_settings.get('enable_auto_deletion'))
+    ENABLE_INTERNAL_SHARING = bool(system_settings.get('enable_internal_sharing'))
     ASR_RETURN_SPEAKER_EMBEDDINGS = os.environ.get('ASR_RETURN_SPEAKER_EMBEDDINGS', 'false').lower() == 'true'
     ENABLE_AUTO_EXPORT = os.environ.get('ENABLE_AUTO_EXPORT', 'false').lower() == 'true'
 

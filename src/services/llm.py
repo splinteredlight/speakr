@@ -5,35 +5,21 @@ LLM API integration services (OpenAI/OpenRouter/Anthropic).
 import json
 import logging
 import os
-import re
 import sys
-import threading
 import time
 
 import httpx
 from openai import APITimeoutError, BadRequestError
 
-try:
-    from anthropic import Anthropic
-    HAS_ANTHROPIC = True
-except ImportError:
-    HAS_ANTHROPIC = False
-
 # Use standard logging instead of current_app.logger for context independence
 logger = logging.getLogger(__name__)
 
 
-class TokenBudgetExceeded(Exception):
-    """Raised when user exceeds their token budget."""
-    # The budget is as used up at the second attempt as at the first: the job
-    # queue does not retry (src/services/job_queue.py reads this attribute)
-    permanent = True
-    def __init__(self, message, usage_percentage=100):
-        self.message = message
-        self.usage_percentage = usage_percentage
-        super().__init__(message)
+# Defined by the budget owner; imported from here by the callers of the LLM
+from src.services.budget import TokenBudgetExceeded  # noqa: F401
 
-from src.services import llm_config
+from src.services import anthropic_provider, budget, llm_config
+from src.utils import system_settings
 from src.services.thinking_filter import ThinkingFilter
 from src.utils.error_text import log_failure
 
@@ -140,13 +126,10 @@ _ROLE_ATTRIBUTES = {
     'TRANSLATION_GPT5_REASONING_EFFORT': ('translation', 'gpt5_reasoning_effort'),
     'TRANSLATION_GPT5_VERBOSITY': ('translation', 'gpt5_verbosity'),
 }
-_RUNTIME_ATTRIBUTES = {
-    'LLM_REQUEST_TIMEOUT': 'request_timeout',
-    'LLM_MAX_RETRIES': 'max_retries',
-    'LLM_CONNECT_TIMEOUT': 'connect_timeout',
-    'LLM_WRITE_TIMEOUT': 'write_timeout',
-    'ENABLE_STREAM_OPTIONS': 'enable_stream_options',
-}
+# The .env name of each runtime setting -> its field of RuntimeSettings.
+_RUNTIME_ATTRIBUTES = {system_settings.setting(key).env: name
+                       for name, key in llm_config.RUNTIME_SETTINGS.items()}
+_STREAM_OPTIONS = system_settings.setting('enable_stream_options').env
 _CLIENT_ATTRIBUTES = {'client': 'text', 'chat_client': 'chat', 'translation_client': 'translation'}
 # Every name __getattr__ computes. An attribute of that name set on the module
 # shadows the live value until it is deleted again: pytest's monkeypatch
@@ -327,238 +310,44 @@ class LLMNotConfiguredError(ValueError):
     """No text model is configured; the API answers with text_model_not_configured."""
 
 
-def is_anthropic_provider(base_url=None):
-    """Check if the provider is Anthropic based on the base URL (default: the text model's)."""
-    url = (base_url if base_url is not None else (_cfg('TEXT_MODEL_BASE_URL') or '')).lower()
-    return 'anthropic.com' in url
-
-
-def _anthropic_base_url(url):
-    """Normalize a base URL for the Anthropic SDK (strip trailing /v1 if present)."""
-    url = (url or '').rstrip('/')
-    if url.endswith('/v1'):
-        url = url[:-3]
-    return url or None
-
-
-# Anthropic SDK clients, one per (key, server, timeouts, retries). Upstream
-# resolves the model configuration at call time since 0.11.4 (models can be
-# assigned in the admin panel without a restart), so the clients are built on
-# first use instead of at import and follow a changed configuration.
-_anthropic_clients = {}
-_anthropic_clients_lock = threading.Lock()
-
-
-def _anthropic_client_for(api_key, base_url):
-    """The Anthropic SDK client for a key and server, built once per configuration."""
-    if not HAS_ANTHROPIC:
-        raise LLMNotConfiguredError(
-            "The model's base URL points at Anthropic but the anthropic SDK client "
-            "is unavailable (is the 'anthropic' package installed?)")
-    runtime = llm_config.runtime_settings()
-    signature = (api_key, _anthropic_base_url(base_url), runtime.connect_timeout,
-                 float(runtime.request_timeout), runtime.write_timeout, runtime.max_retries)
-    with _anthropic_clients_lock:
-        cl = _anthropic_clients.get(signature)
-        if cl is None:
-            # anthropic SDK 1.x is built on httpx2: a Timeout from the old
-            # ``httpx`` package makes every request die with "'Timeout' object
-            # cannot be interpreted as an integer" (surfaced as
-            # APIConnectionError), so build the SDK's own Timeout type.
-            try:
-                from anthropic import Timeout as _AnthropicTimeout
-                timeout = _AnthropicTimeout(
-                    connect=runtime.connect_timeout, read=float(runtime.request_timeout),
-                    write=runtime.write_timeout, pool=30.0)
-            except ImportError:  # very old SDK without the export
-                timeout = float(runtime.request_timeout)
-            if len(_anthropic_clients) >= 8:
-                _anthropic_clients.clear()
-            cl = Anthropic(
-                api_key=api_key or "not-needed",
-                base_url=signature[1],
-                timeout=timeout,
-                max_retries=runtime.max_retries,
-            )
-            _anthropic_clients[signature] = cl
-        return cl
-
-
-class _AttrDict:
-    """Simple object that allows attribute access for OpenAI-compatible response wrapping."""
-    def __init__(self, **kwargs):
-        for k, v in kwargs.items():
-            setattr(self, k, v)
-
-
-def _anthropic_accepts_temperature(model_name):
-    """Whether the Anthropic API still honours a sampling temperature for this model.
-
-    anthropic SDK 1.x removed the typed ``temperature`` kwarg from
-    ``messages.create()`` / ``.stream()`` (passing it is a TypeError), but the
-    API itself still accepts it on Claude 3.x and Claude 4.0-4.6 and rejects it
-    with a 400 on Opus 4.7+ and every Claude 5 model.  We forward it via
-    ``extra_body`` only where it is accepted, so summaries keep the same
-    sampling behaviour as before the SDK upgrade.
-    """
-    m = re.search(r'claude-(?:[a-z]+-)?(\d+)(?:-(\d{1,2})(?!\d))?', model_name or '')
-    if not m:
-        return False
-    major = int(m.group(1))
-    minor = int(m.group(2) or 0)
-    if major <= 3:
-        return True
-    if major == 4:
-        return minor <= 6
-    return False
-
-
-def _anthropic_accepts_effort(model_name):
-    """Whether ``output_config.effort`` is accepted: Claude 4.6 and newer."""
-    m = re.search(r'claude-(?:[a-z]+-)?(\d+)(?:-(\d{1,2})(?!\d))?', model_name or '')
-    if not m:
-        return False
-    major = int(m.group(1))
-    minor = int(m.group(2) or 0)
-    return major >= 5 or (major == 4 and minor >= 6)
-
-
-def _make_anthropic_request(anthropic_cl, messages, model_name,
-                             temperature=0.7, max_tokens=None, stream=False,
-                             response_format=None, extra_body_config=None):
-    """
-    Make a request using the Anthropic SDK.
-    Returns OpenAI-compatible response objects so callers don't need changes.
-    """
-    # Extract system messages (Anthropic takes system as a separate parameter)
-    system_parts = []
-    user_messages = []
-    for msg in messages:
-        if msg['role'] == 'system':
-            system_parts.append(msg['content'])
-        else:
-            user_messages.append({'role': msg['role'], 'content': msg['content']})
-
-    system_text = '\n\n'.join(system_parts) if system_parts else None
-
-    # Anthropic has no response_format param — add JSON instruction to system prompt
-    if response_format and response_format.get('type') == 'json_object':
-        json_instruction = '\n\nIMPORTANT: You must respond ONLY with valid JSON. No other text.'
-        system_text = (system_text + json_instruction) if system_text else json_instruction
-
-    kwargs = {
-        'model': model_name,
-        'messages': user_messages,
-        'max_tokens': max_tokens or 4096,
+def _text_model_settings():
+    """The text role's request settings, resolved when the call is made."""
+    return {
+        'model_name': _cfg('TEXT_MODEL_NAME'),
+        'base_url': _cfg('TEXT_MODEL_BASE_URL'),
+        'api_key': _cfg('TEXT_MODEL_API_KEY'),  # fork: read by the Anthropic route
+        'gpt5_force': _cfg('TEXT_MODEL_GPT5_FORCE'),
+        'gpt5_reasoning_effort': _cfg('GPT5_REASONING_EFFORT'),
+        'gpt5_verbosity': _cfg('GPT5_VERBOSITY'),
+        'extra_body': _cfg('TEXT_MODEL_EXTRA_BODY'),
+        'extra_body_variable': 'TEXT_MODEL_EXTRA_BODY',
+        'extra_body_error': _cfg('TEXT_MODEL_EXTRA_BODY_ERROR'),
     }
-    if system_text:
-        kwargs['system'] = system_text
-    # SDK 1.x has no temperature kwarg; send it in the raw body only where the
-    # model still accepts it (see _anthropic_accepts_temperature).
-    extra_body = {}
-    if temperature is not None and _anthropic_accepts_temperature(model_name):
-        extra_body['temperature'] = temperature
-    # output_config.effort (Claude 4.6+ only; older models reject the field).
-    # ANTHROPIC_EFFORT empty/unset => let the model use its default.
-    effort = (os.environ.get('ANTHROPIC_EFFORT') or '').strip()
-    if effort and _anthropic_accepts_effort(model_name):
-        extra_body['output_config'] = {'effort': effort}
-    # The role's configured request parameters (TEXT_MODEL_EXTRA_BODY or the
-    # Extra Body of an admin-panel model) are applied last, as upstream does.
-    if extra_body_config:
-        extra_body.update(extra_body_config)
-    if extra_body:
-        kwargs['extra_body'] = extra_body
-
-    if stream:
-        return _anthropic_stream_generator(anthropic_cl, kwargs)
-
-    # Non-streaming request (retries and timeout handled by the SDK client)
-    response = anthropic_cl.messages.create(**kwargs)
-
-    # Map response to OpenAI-compatible shape
-    text = ''.join(block.text for block in response.content if block.type == 'text')
-
-    finish_map = {'end_turn': 'stop', 'max_tokens': 'length', 'stop_sequence': 'stop'}
-    finish_reason = finish_map.get(response.stop_reason, response.stop_reason)
-
-    usage = _AttrDict(
-        prompt_tokens=response.usage.input_tokens,
-        completion_tokens=response.usage.output_tokens,
-        total_tokens=response.usage.input_tokens + response.usage.output_tokens,
-        cost=None
-    )
-    message = _AttrDict(content=text, refusal=None, tool_calls=None)
-    choice = _AttrDict(message=message, finish_reason=finish_reason, index=0)
-
-    return _AttrDict(choices=[choice], usage=usage, id=response.id, model=response.model)
 
 
-def _anthropic_stream_generator(anthropic_cl, kwargs):
-    """Stream from Anthropic SDK, yielding OpenAI-compatible chunk objects."""
-    with anthropic_cl.messages.stream(**kwargs) as stream:
-        for text in stream.text_stream:
-            chunk_delta = _AttrDict(content=text)
-            chunk_choice = _AttrDict(delta=chunk_delta, index=0)
-            yield _AttrDict(choices=[chunk_choice], usage=None)
+def _run_completion(client, settings, messages, *, temperature, response_format, stream,
+                    max_tokens, user_id, operation_type, log_label, gpt5_label,
+                    gpt5_suffix='', tools=None, tool_choice=None, log_empty_details=False):
+    """Run one completion through the budget, parameter, tracking and error path.
 
-        # Get final message for usage stats
-        final = stream.get_final_message()
-        if final.usage:
-            final_usage = _AttrDict(
-                prompt_tokens=final.usage.input_tokens,
-                completion_tokens=final.usage.output_tokens,
-                total_tokens=final.usage.input_tokens + final.usage.output_tokens,
-                cost=None
-            )
-            yield _AttrDict(choices=[], usage=final_usage)
-
-
-def call_llm_completion(messages, temperature=0.7, response_format=None, stream=False, max_tokens=None,
-                        user_id=None, operation_type=None):
+    The caller resolves the role's client and settings and chooses the log
+    labels. ``log_empty_details`` adds the refusal and tool-call diagnostics
+    that only the text model path reports.
     """
-    Centralized function for LLM API calls with proper error handling and logging.
-
-    Args:
-        messages: List of message dicts with 'role' and 'content'
-        temperature: Sampling temperature (0-1) - ignored for GPT-5 models
-        response_format: Optional response format dict (e.g., {"type": "json_object"})
-        stream: Whether to stream the response
-        max_tokens: Optional maximum tokens to generate
-        user_id: Optional user ID for token tracking and budget enforcement
-        operation_type: Optional operation type for token tracking (e.g., 'summarization', 'chat')
-
-    Returns:
-        OpenAI completion object or generator (if streaming)
-    """
-    effective_client = _cfg('client')
-    if not effective_client:
-        raise LLMNotConfiguredError("No text model is configured. Set TEXT_MODEL_BASE_URL, and TEXT_MODEL_API_KEY for a hosted service.")
-
-    model_name = _cfg('TEXT_MODEL_NAME')
-    base_url = _cfg('TEXT_MODEL_BASE_URL') or ''
+    model_name = settings['model_name']
+    base_url = settings['base_url'] or ''
     runtime = llm_config.runtime_settings()
 
-    # Check budget before making the call
+    # Refused when the monthly token budget is used up (src/services/budget.py)
     if user_id and operation_type:
-        try:
-            from src.services.token_tracking import token_tracker
-            can_proceed, usage_pct, msg = token_tracker.check_budget(user_id)
-            if not can_proceed:
-                raise TokenBudgetExceeded(msg, usage_pct)
-            if usage_pct >= 80:
-                logger.warning(f"User {user_id} at {usage_pct:.1f}% of token budget")
-        except TokenBudgetExceeded:
-            raise
-        except Exception as e:
-            # Log but don't block on budget check errors
-            logger.warning(f"Budget check failed for user {user_id}: {e}")
+        budget.enforce_budget(user_id, budget.TOKENS)
 
+    request_started_at = None
     try:
         # Check if we're using GPT-5 with OpenAI API (or forced for Azure AI
         # Foundry and other gateways the URL check can't detect).
         using_gpt5 = (
-            bool(_cfg('TEXT_MODEL_GPT5_FORCE'))
+            bool(settings['gpt5_force'])
             or (is_gpt5_model(model_name) and 'api.openai.com' in base_url)
         )
 
@@ -570,16 +359,16 @@ def call_llm_completion(messages, temperature=0.7, response_format=None, stream=
 
         # Add stream_options to get usage in final chunk for streaming
         # Some LLM servers don't support this OpenAI-specific option
-        if stream and _cfg('ENABLE_STREAM_OPTIONS'):
+        if stream and _cfg(_STREAM_OPTIONS):
             completion_args["stream_options"] = {"include_usage": True}
 
         if using_gpt5:
             # GPT-5 models don't support temperature, top_p, or logprobs
             # They use reasoning_effort and verbosity instead
-            logger.debug(f"Using GPT-5 model: {model_name} - applying GPT-5 specific parameters")
+            logger.debug(f"Using GPT-5 {gpt5_label}: {model_name}{gpt5_suffix}")
 
-            completion_args["reasoning_effort"] = _cfg('GPT5_REASONING_EFFORT')
-            completion_args["verbosity"] = _cfg('GPT5_VERBOSITY')
+            completion_args["reasoning_effort"] = settings['gpt5_reasoning_effort']
+            completion_args["verbosity"] = settings['gpt5_verbosity']
 
             # Use max_completion_tokens instead of max_tokens for GPT-5
             if max_tokens:
@@ -594,8 +383,12 @@ def call_llm_completion(messages, temperature=0.7, response_format=None, stream=
         if response_format:
             completion_args["response_format"] = response_format
 
-        _add_extra_body(completion_args, _cfg('TEXT_MODEL_EXTRA_BODY'),
-                        _cfg('TEXT_MODEL_EXTRA_BODY_ERROR'))
+        if tools:
+            completion_args["tools"] = tools
+            if tool_choice:
+                completion_args["tool_choice"] = tool_choice
+
+        _add_extra_body(completion_args, settings['extra_body'], settings['extra_body_error'])
 
         # Make the resolved max_tokens visible in logs so users can confirm
         # their SUMMARY_MAX_TOKENS / CHAT_MAX_TOKENS / etc. settings actually
@@ -603,20 +396,22 @@ def call_llm_completion(messages, temperature=0.7, response_format=None, stream=
         # max_completion_tokens for GPT-5 and max_tokens otherwise.
         budget_key = 'max_completion_tokens' if using_gpt5 else 'max_tokens'
         logger.info(
-            f"LLM call: operation={operation_type or 'unspecified'}, model={model_name}, "
+            f"{log_label} call: operation={operation_type or 'unspecified'}, model={model_name}, "
             f"{budget_key}={completion_args.get(budget_key, 'provider default')}"
         )
 
         request_started_at = time.monotonic()
-        if is_anthropic_provider(base_url):
-            response = _make_anthropic_request(
-                _anthropic_client_for(_cfg('TEXT_MODEL_API_KEY'), base_url), messages, model_name,
-                temperature=completion_args.get('temperature'),
-                max_tokens=max_tokens, stream=stream, response_format=response_format,
-                extra_body_config=completion_args.get('extra_body'),
-            )
+        if anthropic_provider.handles(base_url):
+            # Fork: a role that points at anthropic.com goes through the
+            # Anthropic SDK (src/services/anthropic_provider.py); the response
+            # has the OpenAI shape, so everything below applies unchanged.
+            response = anthropic_provider.complete(
+                settings.get('api_key'), base_url, messages, model_name,
+                temperature=completion_args.get('temperature'), max_tokens=max_tokens,
+                stream=stream, response_format=response_format,
+                extra_body=completion_args.get('extra_body'))
         else:
-            response = effective_client.chat.completions.create(**completion_args)
+            response = client.chat.completions.create(**completion_args)
 
         # Track usage for non-streaming calls
         if user_id and operation_type and not stream and response.usage:
@@ -641,26 +436,27 @@ def call_llm_completion(messages, temperature=0.7, response_format=None, stream=
         if not stream and response.choices:
             content = response.choices[0].message.content
             if not content:
-                logger.warning(f"LLM returned empty content. Model: {model_name}, finish_reason: {response.choices[0].finish_reason}")
-                # Log more details if available
-                # The refusal text and the tool-call arguments are model output
-                # about user content: DEBUG only (discussion #603).
-                if getattr(response.choices[0].message, 'refusal', None):
-                    logger.warning(f"Refusal present ({len(str(response.choices[0].message.refusal))} characters)")
-                    logger.debug(f"Refusal: {response.choices[0].message.refusal}")
-                if hasattr(response.choices[0].message, 'tool_calls') and response.choices[0].message.tool_calls:
-                    logger.warning(f"Tool calls present: {len(response.choices[0].message.tool_calls)}")
-                    logger.debug(f"Tool calls: {response.choices[0].message.tool_calls}")
+                logger.warning(f"{log_label} returned empty content. Model: {model_name}, finish_reason: {response.choices[0].finish_reason}")
+                if log_empty_details:
+                    # Log more details if available
+                    # The refusal text and the tool-call arguments are model output
+                    # about user content: DEBUG only (discussion #603).
+                    if getattr(response.choices[0].message, 'refusal', None):
+                        logger.warning(f"Refusal present ({len(str(response.choices[0].message.refusal))} characters)")
+                        logger.debug(f"Refusal: {response.choices[0].message.refusal}")
+                    if hasattr(response.choices[0].message, 'tool_calls') and response.choices[0].message.tool_calls:
+                        logger.warning(f"Tool calls present: {len(response.choices[0].message.tool_calls)}")
+                        logger.debug(f"Tool calls: {response.choices[0].message.tool_calls}")
 
         return response
 
     except TokenBudgetExceeded:
         raise
     except APITimeoutError:
-        elapsed = time.monotonic() - request_started_at if 'request_started_at' in locals() else None
+        elapsed = time.monotonic() - request_started_at if request_started_at is not None else None
         elapsed_str = f"{elapsed:.1f}s" if elapsed is not None else "unknown"
         logger.error(
-            f"LLM request timed out after {elapsed_str} (configured read_timeout={runtime.request_timeout}s, "
+            f"{log_label} request timed out after {elapsed_str} (configured read_timeout={runtime.request_timeout}s, "
             f"max_retries={runtime.max_retries}, model={model_name}). "
             f"If the elapsed time is much shorter than the configured timeout, an upstream proxy or the "
             f"provider is closing the connection early. For reasoning models that take longer to think, "
@@ -670,9 +466,47 @@ def call_llm_completion(messages, temperature=0.7, response_format=None, stream=
     except Exception as e:
         # The provider's error text can quote the prompt: metadata at ERROR,
         # the text at DEBUG (src/utils/error_text.py).
-        log_failure(logger, logging.ERROR, f"LLM API call failed (operation={operation_type or 'unspecified'})", e)
-        _log_rejected_parameters(e, 'TEXT_MODEL_EXTRA_BODY', _cfg('TEXT_MODEL_EXTRA_BODY'))
+        log_failure(logger, logging.ERROR, f"{log_label} API call failed (operation={operation_type or 'unspecified'})", e)
+        _log_rejected_parameters(e, settings['extra_body_variable'], settings['extra_body'])
         raise
+
+
+def call_llm_completion(messages, temperature=0.7, response_format=None, stream=False, max_tokens=None,
+                        user_id=None, operation_type=None):
+    """
+    Centralized function for LLM API calls with proper error handling and logging.
+
+    Args:
+        messages: List of message dicts with 'role' and 'content'
+        temperature: Sampling temperature (0-1) - ignored for GPT-5 models
+        response_format: Optional response format dict (e.g., {"type": "json_object"})
+        stream: Whether to stream the response
+        max_tokens: Optional maximum tokens to generate
+        user_id: Optional user ID for token tracking and budget enforcement
+        operation_type: Optional operation type for token tracking (e.g., 'summarization', 'chat')
+
+    Returns:
+        OpenAI completion object or generator (if streaming)
+    """
+    effective_client = _cfg('client')
+    if not effective_client:
+        raise LLMNotConfiguredError("No text model is configured. Set TEXT_MODEL_BASE_URL, and TEXT_MODEL_API_KEY for a hosted service.")
+
+    return _run_completion(
+        effective_client,
+        _text_model_settings(),
+        messages,
+        temperature=temperature,
+        response_format=response_format,
+        stream=stream,
+        max_tokens=max_tokens,
+        user_id=user_id,
+        operation_type=operation_type,
+        log_label='LLM',
+        gpt5_label='model',
+        gpt5_suffix=' - applying GPT-5 specific parameters',
+        log_empty_details=True,
+    )
 
 
 def call_chat_completion(messages, temperature=0.7, response_format=None, stream=False, max_tokens=None,
@@ -698,131 +532,25 @@ def call_chat_completion(messages, temperature=0.7, response_format=None, stream
     """
     effective_client = _cfg('chat_client') or _cfg('client')
     chat_config = get_chat_config()
-    runtime = llm_config.runtime_settings()
 
     if not effective_client:
         raise ValueError("Chat LLM client not initialized")
 
-    # Check budget before making the call
-    if user_id and operation_type:
-        try:
-            from src.services.token_tracking import token_tracker
-            can_proceed, usage_pct, msg = token_tracker.check_budget(user_id)
-            if not can_proceed:
-                raise TokenBudgetExceeded(msg, usage_pct)
-            if usage_pct >= 80:
-                logger.warning(f"User {user_id} at {usage_pct:.1f}% of token budget")
-        except TokenBudgetExceeded:
-            raise
-        except Exception as e:
-            # Log but don't block on budget check errors
-            logger.warning(f"Budget check failed for user {user_id}: {e}")
-
-    try:
-        model_name = chat_config['model_name']
-        base_url = chat_config['base_url'] or ''
-
-        # Check if we're using GPT-5 with OpenAI API (or forced via env for
-        # Azure AI Foundry and other gateways the URL check can't detect)
-        using_gpt5 = chat_config['gpt5_force'] or (is_gpt5_model(model_name) and 'api.openai.com' in base_url)
-
-        completion_args = {
-            "model": model_name,
-            "messages": messages,
-            "stream": stream
-        }
-
-        # Add stream_options to get usage in final chunk for streaming
-        # Some LLM servers don't support this OpenAI-specific option
-        if stream and _cfg('ENABLE_STREAM_OPTIONS'):
-            completion_args["stream_options"] = {"include_usage": True}
-
-        if using_gpt5:
-            logger.debug(f"Using GPT-5 chat model: {model_name}")
-            # Use chat-specific GPT-5 settings from config
-            completion_args["reasoning_effort"] = chat_config['gpt5_reasoning_effort']
-            completion_args["verbosity"] = chat_config['gpt5_verbosity']
-
-            if max_tokens:
-                completion_args["max_completion_tokens"] = max_tokens
-        else:
-            completion_args["temperature"] = temperature
-            if max_tokens:
-                completion_args["max_tokens"] = max_tokens
-
-        if response_format:
-            completion_args["response_format"] = response_format
-
-        if tools:
-            completion_args["tools"] = tools
-            if tool_choice:
-                completion_args["tool_choice"] = tool_choice
-
-        _add_extra_body(completion_args, chat_config['extra_body'], chat_config['extra_body_error'])
-
-        # Visibility: surface the resolved budget per call so admins can
-        # confirm CHAT_MAX_TOKENS or per-call overrides took effect.
-        budget_key = 'max_completion_tokens' if using_gpt5 else 'max_tokens'
-        logger.info(
-            f"Chat LLM call: operation={operation_type or 'unspecified'}, model={model_name}, "
-            f"{budget_key}={completion_args.get(budget_key, 'provider default')}"
-        )
-
-        request_started_at = time.monotonic()
-        if is_anthropic_provider(base_url):
-            response = _make_anthropic_request(
-                _anthropic_client_for(chat_config['api_key'], base_url), messages, model_name,
-                temperature=completion_args.get('temperature'),
-                max_tokens=max_tokens, stream=stream, response_format=response_format,
-                extra_body_config=completion_args.get('extra_body'),
-            )
-        else:
-            response = effective_client.chat.completions.create(**completion_args)
-
-        # Track usage for non-streaming calls
-        if user_id and operation_type and not stream and response.usage:
-            try:
-                from src.services.token_tracking import token_tracker
-                cached_tokens, cache_write_tokens = extract_cache_tokens(response.usage)
-                token_tracker.record_usage(
-                    user_id=user_id,
-                    operation_type=operation_type,
-                    prompt_tokens=response.usage.prompt_tokens,
-                    completion_tokens=response.usage.completion_tokens,
-                    total_tokens=response.usage.total_tokens,
-                    model_name=model_name,
-                    cost=getattr(response.usage, 'cost', None),
-                    cached_tokens=cached_tokens,
-                    cache_write_tokens=cache_write_tokens
-                )
-            except Exception as e:
-                logger.warning(f"Failed to record token usage: {e}")
-
-        # Debug log for empty responses
-        if not stream and response.choices:
-            content = response.choices[0].message.content
-            if not content:
-                logger.warning(f"Chat LLM returned empty content. Model: {model_name}, finish_reason: {response.choices[0].finish_reason}")
-
-        return response
-
-    except TokenBudgetExceeded:
-        raise
-    except APITimeoutError:
-        elapsed = time.monotonic() - request_started_at if 'request_started_at' in locals() else None
-        elapsed_str = f"{elapsed:.1f}s" if elapsed is not None else "unknown"
-        logger.error(
-            f"Chat LLM request timed out after {elapsed_str} (configured read_timeout={runtime.request_timeout}s, "
-            f"max_retries={runtime.max_retries}, model={model_name}). "
-            f"If the elapsed time is much shorter than the configured timeout, an upstream proxy or the "
-            f"provider is closing the connection early. For reasoning models that take longer to think, "
-            f"increase LLM_REQUEST_TIMEOUT."
-        )
-        raise
-    except Exception as e:
-        log_failure(logger, logging.ERROR, f"Chat LLM API call failed (operation={operation_type or 'unspecified'})", e)
-        _log_rejected_parameters(e, chat_config['extra_body_variable'], chat_config['extra_body'])
-        raise
+    return _run_completion(
+        effective_client,
+        chat_config,
+        messages,
+        temperature=temperature,
+        response_format=response_format,
+        stream=stream,
+        max_tokens=max_tokens,
+        user_id=user_id,
+        operation_type=operation_type,
+        tools=tools,
+        tool_choice=tool_choice,
+        log_label='Chat LLM',
+        gpt5_label='chat model',
+    )
 
 
 def call_translation_completion(messages, temperature=0.7, response_format=None, stream=False, max_tokens=None,
@@ -846,123 +574,23 @@ def call_translation_completion(messages, temperature=0.7, response_format=None,
     """
     effective_client = _cfg('translation_client') or _cfg('client')
     translation_config = get_translation_config()
-    runtime = llm_config.runtime_settings()
 
     if not effective_client:
         raise ValueError("Translation LLM client not initialized")
 
-    # Check budget before making the call
-    if user_id and operation_type:
-        try:
-            from src.services.token_tracking import token_tracker
-            can_proceed, usage_pct, msg = token_tracker.check_budget(user_id)
-            if not can_proceed:
-                raise TokenBudgetExceeded(msg, usage_pct)
-            if usage_pct >= 80:
-                logger.warning(f"User {user_id} at {usage_pct:.1f}% of token budget")
-        except TokenBudgetExceeded:
-            raise
-        except Exception as e:
-            # Log but don't block on budget check errors
-            logger.warning(f"Budget check failed for user {user_id}: {e}")
-
-    try:
-        model_name = translation_config['model_name']
-        base_url = translation_config['base_url'] or ''
-
-        # Check if we're using GPT-5 with OpenAI API (or forced via env for
-        # Azure AI Foundry and other gateways the URL check can't detect)
-        using_gpt5 = translation_config['gpt5_force'] or (is_gpt5_model(model_name) and 'api.openai.com' in base_url)
-
-        completion_args = {
-            "model": model_name,
-            "messages": messages,
-            "stream": stream
-        }
-
-        # Add stream_options to get usage in final chunk for streaming
-        # Some LLM servers don't support this OpenAI-specific option
-        if stream and _cfg('ENABLE_STREAM_OPTIONS'):
-            completion_args["stream_options"] = {"include_usage": True}
-
-        if using_gpt5:
-            logger.debug(f"Using GPT-5 translation model: {model_name}")
-            completion_args["reasoning_effort"] = translation_config['gpt5_reasoning_effort']
-            completion_args["verbosity"] = translation_config['gpt5_verbosity']
-
-            if max_tokens:
-                completion_args["max_completion_tokens"] = max_tokens
-        else:
-            completion_args["temperature"] = temperature
-            if max_tokens:
-                completion_args["max_tokens"] = max_tokens
-
-        if response_format:
-            completion_args["response_format"] = response_format
-
-        _add_extra_body(completion_args, translation_config['extra_body'], translation_config['extra_body_error'])
-
-        budget_key = 'max_completion_tokens' if using_gpt5 else 'max_tokens'
-        logger.info(
-            f"Translation LLM call: operation={operation_type or 'unspecified'}, model={model_name}, "
-            f"{budget_key}={completion_args.get(budget_key, 'provider default')}"
-        )
-
-        request_started_at = time.monotonic()
-        if is_anthropic_provider(base_url):
-            response = _make_anthropic_request(
-                _anthropic_client_for(translation_config['api_key'], base_url), messages, model_name,
-                temperature=completion_args.get('temperature'),
-                max_tokens=max_tokens, stream=stream, response_format=response_format,
-                extra_body_config=completion_args.get('extra_body'),
-            )
-        else:
-            response = effective_client.chat.completions.create(**completion_args)
-
-        # Track usage for non-streaming calls
-        if user_id and operation_type and not stream and response.usage:
-            try:
-                from src.services.token_tracking import token_tracker
-                cached_tokens, cache_write_tokens = extract_cache_tokens(response.usage)
-                token_tracker.record_usage(
-                    user_id=user_id,
-                    operation_type=operation_type,
-                    prompt_tokens=response.usage.prompt_tokens,
-                    completion_tokens=response.usage.completion_tokens,
-                    total_tokens=response.usage.total_tokens,
-                    model_name=model_name,
-                    cost=getattr(response.usage, 'cost', None),
-                    cached_tokens=cached_tokens,
-                    cache_write_tokens=cache_write_tokens
-                )
-            except Exception as e:
-                logger.warning(f"Failed to record token usage: {e}")
-
-        # Debug log for empty responses
-        if not stream and response.choices:
-            content = response.choices[0].message.content
-            if not content:
-                logger.warning(f"Translation LLM returned empty content. Model: {model_name}, finish_reason: {response.choices[0].finish_reason}")
-
-        return response
-
-    except TokenBudgetExceeded:
-        raise
-    except APITimeoutError:
-        elapsed = time.monotonic() - request_started_at if 'request_started_at' in locals() else None
-        elapsed_str = f"{elapsed:.1f}s" if elapsed is not None else "unknown"
-        logger.error(
-            f"Translation LLM request timed out after {elapsed_str} (configured read_timeout={runtime.request_timeout}s, "
-            f"max_retries={runtime.max_retries}, model={model_name}). "
-            f"If the elapsed time is much shorter than the configured timeout, an upstream proxy or the "
-            f"provider is closing the connection early. For reasoning models that take longer to think, "
-            f"increase LLM_REQUEST_TIMEOUT."
-        )
-        raise
-    except Exception as e:
-        log_failure(logger, logging.ERROR, f"Translation LLM API call failed (operation={operation_type or 'unspecified'})", e)
-        _log_rejected_parameters(e, translation_config['extra_body_variable'], translation_config['extra_body'])
-        raise
+    return _run_completion(
+        effective_client,
+        translation_config,
+        messages,
+        temperature=temperature,
+        response_format=response_format,
+        stream=stream,
+        max_tokens=max_tokens,
+        user_id=user_id,
+        operation_type=operation_type,
+        log_label='Translation LLM',
+        gpt5_label='translation model',
+    )
 
 
 def format_api_error_message(error_str):

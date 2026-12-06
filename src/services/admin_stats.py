@@ -3,7 +3,8 @@
 One read for the whole tab: headline numbers for a range of days with the
 range before it for comparison, recordings per day by source, processing
 time and failure rate, model usage per day by operation, cost per model,
-twelve months of cost, the latest failed recordings and one row per user.
+twelve months of cost and one row per user. The failed jobs are listed on
+the Jobs tab (src/services/admin_jobs.py), by id and without titles.
 
 Days are UTC calendar days, like the usage tables they read.
 """
@@ -17,6 +18,7 @@ from sqlalchemy import case, extract
 
 from src.database import db
 from src.models import Recording, TokenUsage, TranscriptionUsage, User
+from src.services import budget
 from src.services.token_tracking import token_tracker
 
 RANGES = (7, 30, 90)
@@ -188,52 +190,28 @@ def build_overview(days=30, today=None):
         row['cost'] += float(cost or 0)
     model_rows = sorted(models.values(), key=lambda r: (-r['cost'], -r['tokens'], -r['minutes'], r['model']))
 
-    # ---- latest failed recordings
-    # Named by id: the recordings belong to other users, so no title and no
-    # file name is returned to the administrator.
-    failed_recent = [
-        {'id': r.id, 'username': username,
-         'created_at': r.created_at.isoformat() + 'Z' if r.created_at else None,
-         'error': (r.error_message or '')[:300]}
-        for r, username in db.session.query(Recording, User.username).join(User, User.id == Recording.user_id)
-        .filter(Recording.status == 'FAILED').order_by(Recording.created_at.desc()).limit(5)
-    ]
-
     # ---- one row per user
-    month_start = today.replace(day=1)
     rec_by_user = {uid: (int(n or 0), int(size or 0), last) for uid, n, size, last in db.session.query(
         Recording.user_id, db.func.count(Recording.id),
         db.func.coalesce(db.func.sum(case((Recording.audio_deleted_at.is_(None), Recording.file_size), else_=0)), 0),
         db.func.max(Recording.created_at)).group_by(Recording.user_id)}
-    tok_by_user = dict(db.session.query(TokenUsage.user_id, db.func.sum(TokenUsage.total_tokens))
-                       .filter(TokenUsage.date >= month_start, TokenUsage.date <= today).group_by(TokenUsage.user_id).all())
-    cost_by_user = defaultdict(float)
-    for uid, cost in db.session.query(TokenUsage.user_id, db.func.sum(TokenUsage.cost)) \
-            .filter(TokenUsage.date >= month_start, TokenUsage.date <= today).group_by(TokenUsage.user_id):
-        cost_by_user[uid] += float(cost or 0)
-    sec_by_user = {}
-    for uid, seconds, cost in db.session.query(TranscriptionUsage.user_id, db.func.sum(TranscriptionUsage.audio_duration_seconds),
-                                               db.func.sum(TranscriptionUsage.estimated_cost)) \
-            .filter(TranscriptionUsage.date >= month_start, TranscriptionUsage.date <= today) \
-            .group_by(TranscriptionUsage.user_id):
-        sec_by_user[uid] = int(seconds or 0)
-        cost_by_user[uid] += float(cost or 0)
+    all_users = User.query.order_by(User.username).all()
+    summaries = budget.usage_summaries(all_users, today)
     users = []
-    for u in User.query.order_by(User.username).all():
+    for u in all_users:
         n, size, last = rec_by_user.get(u.id, (0, 0, None))
-        tokens = int(tok_by_user.get(u.id) or 0)
-        seconds = sec_by_user.get(u.id, 0)
-        tb, sb = u.monthly_token_budget, u.monthly_transcription_budget
+        tok, tra = summaries[u.id]['tokens'], summaries[u.id]['transcription']
         users.append({
             'id': u.id, 'username': u.username, 'recordings': n, 'storage': size,
             'storage_quota': u.storage_quota_mb * 1024 * 1024 if u.storage_quota_mb else None,
             'storage_pct': round(size / (u.storage_quota_mb * 1024 * 1024) * 100, 1) if u.storage_quota_mb else None,
+            'storage_level': budget.meter_level(size, u.storage_quota_mb * 1024 * 1024 if u.storage_quota_mb else None),
             'last_recording_at': last.isoformat() + 'Z' if last else None,
-            'tokens_month': tokens, 'token_budget': tb,
-            'token_pct': round(tokens / tb * 100, 1) if tb else None,
-            'minutes_month': seconds // 60, 'minutes_budget': (sb // 60) if sb else None,
-            'minutes_pct': round(seconds / sb * 100, 1) if sb else None,
-            'cost_month': round(cost_by_user.get(u.id, 0.0), 6),
+            'tokens_month': tok['used'], 'token_budget': tok['limit'], 'token_pct': tok['percentage'],
+            'minutes_month': tra['used_minutes'], 'minutes_budget': tra['limit_minutes'],
+            'minutes_pct': tra['percentage'],
+            'token_level': tok['level'], 'minutes_level': tra['level'],
+            'cost_month': round(tok['cost'] + tra['cost'], 6),
         })
 
     from src.services.embeddings import embeddings_are_local
@@ -267,6 +245,5 @@ def build_overview(days=30, today=None):
             'embeddings_local': embeddings_are_local(),
             'models_local': os.environ.get('MODELS_ARE_LOCAL', 'false').lower() == 'true',
         },
-        'failed_recent': failed_recent,
         'users': users,
     }

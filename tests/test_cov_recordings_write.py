@@ -20,7 +20,7 @@ import io
 import os
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -31,6 +31,8 @@ from src.app import app, db
 from src.models import User, Recording, Tag, Folder, RecordingTag, SystemSetting
 from src.utils.ffmpeg_utils import AUDIO_DECODE_FAILED_MESSAGE
 from src.utils.ffprobe import FFProbeError
+
+from tests.support import login as _login
 
 app.config["WTF_CSRF_ENABLED"] = False
 
@@ -51,12 +53,6 @@ def _mk_user(prefix="up"):
     return user
 
 
-def _login(client, user):
-    with client.session_transaction() as sess:
-        sess["_user_id"] = str(user.id)
-        sess["_fresh"] = True
-
-
 def _mk_tag(user, **kwargs):
     tag = Tag(
         name=f"tag_{uuid.uuid4().hex[:8]}",
@@ -69,6 +65,8 @@ def _mk_tag(user, **kwargs):
 
 
 def _mk_folder(user, **kwargs):
+    # Folders are used only while the admin has them on
+    SystemSetting.set_setting("enable_folders", "true", setting_type="boolean")
     folder = Folder(
         name=f"folder_{uuid.uuid4().hex[:8]}",
         user_id=user.id,
@@ -126,9 +124,13 @@ class _FakeStorage:
 
 
 @contextmanager
-def _upload_mocks(staging_dir, has_video=False, audio_codec="mp3"):
+def _upload_mocks(staging_dir, has_video=False, audio_codec="mp3", patch_enqueue=True):
     """Patch all external upload effects. convert_if_needed returns the input
-    path untouched (no conversion); storage is faked so no file moves."""
+    path untouched (no conversion); storage is faked so no file moves.
+
+    patch_enqueue=False keeps the real job queue in place, for tests that
+    run the queued job themselves.
+    """
     fake_storage = _FakeStorage(staging_dir)
 
     def _convert(filepath, **kwargs):
@@ -141,6 +143,8 @@ def _upload_mocks(staging_dir, has_video=False, audio_codec="mp3"):
         result.size_reduction_percent = 0.0
         return result
 
+    enqueue_context = (patch("src.services.job_queue.job_queue.enqueue", return_value=1)
+                       if patch_enqueue else nullcontext(None))
     with patch("src.api.recordings.get_storage_service", return_value=fake_storage), \
          patch("src.services.recording_ingestion.get_codec_info",
                return_value={"has_video": has_video, "audio_codec": audio_codec,
@@ -148,7 +152,7 @@ def _upload_mocks(staging_dir, has_video=False, audio_codec="mp3"):
          patch("src.services.recording_ingestion.convert_if_needed", side_effect=_convert), \
          patch("src.services.recording_ingestion.get_duration", return_value=12.0), \
          patch("src.services.recording_ingestion.get_creation_date", return_value=None), \
-         patch("src.services.job_queue.job_queue.enqueue", return_value=1) as enqueue_mock:
+         enqueue_context as enqueue_mock:
         yield fake_storage, enqueue_mock
 
 

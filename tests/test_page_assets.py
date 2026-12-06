@@ -19,12 +19,13 @@ import uuid
 from unittest.mock import patch
 
 import pytest
-from flask import g
-from flask.testing import FlaskClient
+
+from tests.support import LoginClient as _Client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from src.api.shares import SHARE_PAGE_I18N_NAMESPACES
 from src.app import app, db
 from src.models import User
 from src.utils.i18n_bootstrap import i18n_bootstrap
@@ -210,12 +211,32 @@ def test_bootstrap_for_an_unknown_or_invalid_locale_is_english_only(locale):
     assert list(data["translations"]) == ["en"]
 
 
-# --- Rendered pages -----------------------------------------------------------
+def test_bootstrap_namespaces_keep_only_the_named_entries():
+    """A view may embed a part of the catalogue; the nesting is unchanged."""
+    full = i18n_bootstrap("en")["translations"]["en"]
+    data = i18n_bootstrap("en", {"sharePage", "not_a_namespace"})
+    assert data["locale"] == "en" and list(data["translations"]) == ["en"]
+    assert set(data["translations"]["en"]) == {"sharePage"}
+    assert data["translations"]["en"]["sharePage"] == full["sharePage"]
+    assert "fallback" not in data
 
-class _Client(FlaskClient):
-    def open(self, *args, **kwargs):
-        g.pop("_login_user", None)
-        return super().open(*args, **kwargs)
+
+def test_bootstrap_namespaces_limit_the_english_fallback_table(tmp_path, monkeypatch):
+    """A key the language lacks is filled in English only from the named namespaces."""
+    import json
+    from src.utils import i18n_bootstrap as module
+    (tmp_path / "en.json").write_text(json.dumps(
+        {"nav": {"account": "Account"}, "sharePage": {"subtitle": "Shared recording"}}), encoding="utf-8")
+    (tmp_path / "de.json").write_text(json.dumps({"nav": {"account": "Konto"}}), encoding="utf-8")
+    monkeypatch.setattr(module, "_LOCALES_DIR", str(tmp_path))
+    monkeypatch.setattr(module, "_cache", {})
+    monkeypatch.setattr(module, "_gap_cache", {})
+    data = module.i18n_bootstrap("de", {"sharePage", "not_a_namespace"})
+    assert data["translations"]["de"] == {}
+    assert data["fallback"] == {"sharePage": {"subtitle": "Shared recording"}}
+
+
+# --- Rendered pages -----------------------------------------------------------
 
 
 @contextlib.contextmanager
@@ -318,7 +339,9 @@ def _version_query():
     return "?v=" + quote(_app_version, safe="")
 
 
-def test_rendered_index_has_versioned_entry_asset_urls(german_client):
+def test_rendered_index_has_versioned_entry_asset_urls(german_client, monkeypatch):
+    # The source modules; the bundle of static/dist is tested in test_js_bundle.py.
+    monkeypatch.setenv("SPEAKR_JS_BUNDLE", "false")
     html = german_client.get("/").get_data(as_text=True)
     query = _version_query()
     for asset in ("js/app.modular.js", "css/styles.css", "css/tailwind.css", "js/i18n.js", "js/csrf-refresh.js",
@@ -381,6 +404,7 @@ def test_only_the_client_script_registers_a_worker():
 
 
 THEME_INCLUDE = "{% include 'includes/theme_bootstrap.html' %}"
+THEME_ACCOUNT_INCLUDE = "{% include 'includes/theme_account.html' %}"
 
 
 @pytest.mark.parametrize("page", PAGES)
@@ -392,11 +416,33 @@ def test_theme_is_applied_before_first_paint(page):
     """
     html = _read(page)
     head = html.split("</head>")[0]
-    applies = THEME_INCLUDE in head or re.search(r"classList\.(add|toggle)\('dark'", head)
+    applies = (THEME_INCLUDE in head or THEME_ACCOUNT_INCLUDE in head
+               or re.search(r"classList\.(add|toggle)\('dark'", head))
     assert applies, f"{page}: no theme script in <head>"
-    if THEME_INCLUDE in head:
-        first_css = head.find('rel="stylesheet"')
-        assert first_css == -1 or head.find(THEME_INCLUDE) < first_css, f"{page}: theme include after a stylesheet"
+    for include in (THEME_INCLUDE, THEME_ACCOUNT_INCLUDE):
+        if include in head:
+            first_css = head.find('rel="stylesheet"')
+            assert first_css == -1 or head.find(include) < first_css, f"{page}: {include} after a stylesheet"
+
+
+def test_one_apply_theme_definition_is_shared_by_every_page():
+    """The page-level light/dark and colour-scheme switch is defined once.
+
+    Every page used to carry an inline copy and call it there, so the copies
+    drifted apart in comments alone. The definition lives in
+    includes/theme_account.html, which every page includes first in <head>.
+    """
+    defining = []
+    for dirpath, _, files in os.walk(TEMPLATES):
+        for name in files:
+            if not name.endswith(".html"):
+                continue
+            path = os.path.join(dirpath, name)
+            if "function applyTheme(" in open(path, encoding="utf-8").read():
+                defining.append(os.path.relpath(path, TEMPLATES))
+    assert sorted(defining) == ["includes/theme_account.html"]
+    for page in PAGES:
+        assert THEME_ACCOUNT_INCLUDE in _read(page), page
 
 
 @pytest.mark.parametrize("page", ["index.html", "inquire.html"])
@@ -471,12 +517,16 @@ def shared_recording():
         db.session.commit()
 
 
-def _bootstrap_locale(html):
+def _bootstrap_payload(html):
     import json
     m = re.search(r"window\.__I18N_BOOTSTRAP = (\{.*?\});</script>", html, re.S)
     assert m
     assert html.index("window.__I18N_BOOTSTRAP") < html.index("/static/js/i18n.js")
-    data = json.loads(m.group(1))
+    return json.loads(m.group(1))
+
+
+def _bootstrap_locale(html):
+    data = _bootstrap_payload(html)
     return data["locale"], set(data["translations"])
 
 
@@ -495,6 +545,54 @@ def test_public_share_page_uses_a_signed_in_viewers_language(german_client, shar
     response = german_client.get(f"/share/{shared_recording[2]}", headers={"Accept-Language": "fr"})
     assert response.status_code == 200
     assert _bootstrap_locale(response.get_data(as_text=True)) == ("de", {"de"})
+
+
+def test_public_share_page_embeds_only_the_namespaces_it_uses(shared_recording):
+    """A visitor with only a link does not get the whole app catalogue."""
+    response = app.test_client().get(f"/share/{shared_recording[2]}")
+    assert response.status_code == 200
+    data = _bootstrap_payload(response.get_data(as_text=True))
+    embedded = data["translations"]["en"]
+    assert set(embedded) == set(SHARE_PAGE_I18N_NAMESPACES)
+    assert "admin" not in embedded
+    assert "inquire" not in embedded
+
+
+def test_public_share_page_keeps_the_namespaces_and_keys_it_calls(shared_recording):
+    response = app.test_client().get(f"/share/{shared_recording[2]}")
+    embedded = _bootstrap_payload(response.get_data(as_text=True))["translations"]["en"]
+    for namespace, keys in {
+        "sharePage": ("subtitle", "follow", "builtWith", "pageTitle"),
+        "tooltips": ("play", "pause", "mute", "unmute", "playbackSpeed", "followPlayerDisabled"),
+        "buttons": ("copy", "close", "toggleTheme"),
+        "findReplace": ("find", "previous", "next", "noMatches"),
+        "messages": ("transcriptionCopied", "summaryCopied", "notesCopied"),
+        "toast": ("dismiss",),
+        "help": ("audioDeletedMessage",),
+        "notes": ("title",),
+        "summary": ("title",),
+        "transcription": ("title",),
+        "speakerModal": ("volume",),
+    }.items():
+        assert namespace in embedded, namespace
+        missing = [key for key in keys if key not in embedded[namespace]]
+        assert not missing, (namespace, missing)
+
+
+def test_a_namespace_missing_from_the_allowlist_does_not_break_the_share_page(shared_recording):
+    with patch("src.api.shares.SHARE_PAGE_I18N_NAMESPACES", SHARE_PAGE_I18N_NAMESPACES | {"not_a_namespace"}):
+        response = app.test_client().get(f"/share/{shared_recording[2]}")
+    assert response.status_code == 200
+    embedded = _bootstrap_payload(response.get_data(as_text=True))["translations"]["en"]
+    assert "not_a_namespace" not in embedded
+    assert set(embedded) == set(SHARE_PAGE_I18N_NAMESPACES)
+
+
+def test_pages_without_a_namespace_allowlist_embed_the_full_catalogue(german_client):
+    data = _bootstrap_payload(german_client.get("/account").get_data(as_text=True))
+    assert data == {"locale": "de", "translations": {"de": i18n_bootstrap("de")["translations"]["de"]},
+                    "fallback": {}}
+    assert len(data["translations"]["de"]) == len(i18n_bootstrap("en")["translations"]["en"])
 
 
 # --- Sign-in pages (server-side text) ----------------------------------------

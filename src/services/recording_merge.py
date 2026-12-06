@@ -37,9 +37,12 @@ from datetime import datetime
 
 from flask import current_app
 
+from src.services.recording_access import is_owner
 from src.database import db
 from src.services.recording_deletion import delete_recording_completely
-from src.models import Recording, RecordingTag
+from src.models import Recording
+from src.models.recording_status import TRANSCRIPTION_ENDED_STATUSES
+from src.services.tag_apply import attach_tags, tag_apply_error
 from src.services.job_queue import job_queue
 from src.services.storage.service import get_storage_service
 from src.utils.ffmpeg_utils import _run_ffmpeg_command, FFmpegError
@@ -53,7 +56,7 @@ _MERGED_BITRATE = '192k'
 # Statuses whose audio file is guaranteed stable (not being written/converted by
 # the pipeline). A source mid-transcription may have its audio_path swapped when
 # video is extracted to audio, so PENDING/PROCESSING sources are rejected.
-_STABLE_STATUSES = {'COMPLETED', 'SUMMARIZING', 'FAILED'}
+_STABLE_STATUSES = TRANSCRIPTION_ENDED_STATUSES
 
 # Distinguishes "caller did not choose a notes source" (default to the first
 # source, for API back-compat) from "explicitly keep no notes" (None).
@@ -162,7 +165,7 @@ def _validate_sources(user, recording_ids, storage, require_settled=True):
     recordings = []
     for rid in ordered_ids:
         rec = db.session.get(Recording, rid)
-        if not rec or rec.user_id != user.id:
+        if not rec or not is_owner(rec, user):
             raise MergeError("One or more recordings were not found.")
         if require_settled and rec.status not in _STABLE_STATUSES:
             raise MergeError(
@@ -198,7 +201,7 @@ def create_merge_recording(user, recording_ids, title=None, delete_originals=Fal
     # title step names the merged recording like an upload (AI title or naming
     # template); without an LLM its fallback is the "<first title> (merged)"
     # filename, the name merges had before (#412).
-    from src.utils.titles import resolve_upload_title, upload_title_source
+    from src.services.recording_create import announce_created, new_recording
     user_title = (title or '').strip()
     merged_name = user_title or f"{first.title or 'Recording'} (merged)"
 
@@ -240,48 +243,46 @@ def create_merge_recording(user, recording_ids, title=None, delete_originals=Fal
     # conversation began.
     meeting_dates = [r.meeting_date for r in recordings if r.meeting_date]
     merged_meeting_date = min(meeting_dates) if meeting_dates else now
+    # The first source's folder is kept while the owner may still put a
+    # recording there (a group folder of a group they left is not). Read
+    # before the new row is added, so no query flushes it without its folder.
+    from src.services.folder_assign import assign_folder, effective_folder, folder_assign_error
+    first_folder = effective_folder(first)
+    if first_folder is not None and folder_assign_error(first, first_folder, user, 'folder_access_denied'):
+        first_folder = None
 
-    recording = Recording(
-        audio_path=None,
+    recording = new_recording(
+        user.id,
+        source='merge',
         original_filename=f"{merged_name}.m4a",
-        title=resolve_upload_title(user_title, f"{merged_name}.m4a"),
-        title_source=upload_title_source(user_title),
+        title=user_title,
         # 'QUEUED' matches what job_queue.enqueue() sets for a transcription-side
         # job; set it here too so the row is consistent even before enqueue.
         status='QUEUED',
         meeting_date=merged_meeting_date,
-        user_id=user.id,
         mime_type='audio/mp4',
         notes=merged_notes,
         participants=merged_participants,
         prompt_variables=merged_prompt_variables,
-        folder_id=first.folder_id,
-        processing_source='merge',
+        keep_audio_only=True,  # the merge produces audio only (_concat_audio)
     )
-    db.session.add(recording)
+    if first_folder is not None:
+        # The folder and its shares (#515)
+        assign_folder(recording, first_folder)
     db.session.flush()  # assign recording.id
 
     # Tags are additive too: union across all sources so none are lost. The first
     # source's tags come first (in order) so the transcription-param resolver
     # still keys off the first source's primary tag; other sources' tags follow.
-    order = 1
-    seen_tag_ids = set()
-    for rec in recordings:
-        for tag in rec.tags:
-            if tag.id in seen_tag_ids:
-                continue
-            seen_tag_ids.add(tag.id)
-            db.session.add(RecordingTag(
-                recording_id=recording.id,
-                tag_id=tag.id,
-                order=order,
-                added_at=datetime.utcnow(),
-            ))
-            order += 1
+    # Only the tags the merging user may put on the merged recording are
+    # copied (src/services/tag_apply.py): another user's personal tag on a
+    # source, or a tag of a group the user has left, stays behind.
+    # attach_tags keeps each once, in this order.
+    attach_tags(recording, [tag for rec in recordings for tag in rec.tags
+                            if not tag_apply_error(user, recording, tag)])
 
     db.session.commit()
-    from src.services.webhook_dispatch import emit_recording_created
-    emit_recording_created(recording)
+    announce_created(recording)
 
     try:
         job_queue.enqueue(
@@ -299,8 +300,8 @@ def create_merge_recording(user, recording_ids, title=None, delete_originals=Fal
         )
     except Exception as e:
         current_app.logger.error(f"Merge enqueue failed for recording {recording.id}: {e}")
-        recording.status = 'FAILED'
-        recording.error_message = f"Processing failed: {e}"
+        from src.services.recording_outcome import mark_failed
+        mark_failed(recording, f"Processing failed: {e}")
         db.session.commit()
         raise MergeError("Could not queue the merge for processing.")
 

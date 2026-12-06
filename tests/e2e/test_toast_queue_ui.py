@@ -59,12 +59,12 @@ playwright_api = pytest.importorskip("playwright.sync_api") if os.environ.get("S
 
 from browser_checks import PageProblems, check_common, en, login, precondition_unmet  # noqa: E402
 from seed_recordings import TITLES, write_tone  # noqa: E402
-from smoke_env import read_example  # noqa: E402
+from smoke_env import SMOKE_ADMIN_PASSWORD, read_example  # noqa: E402
 
 BASE = os.environ.get("SPEAKR_BASE_URL", "http://127.0.0.1:8899").rstrip("/")
 _example = read_example()
 ADMIN_EMAIL = os.environ.get("SPEAKR_SMOKE_USER", _example.get("ADMIN_EMAIL", "admin@example.com"))
-ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", _example.get("ADMIN_PASSWORD", "changeme"))
+ADMIN_PASSWORD = os.environ.get("SPEAKR_SMOKE_PASSWORD", SMOKE_ADMIN_PASSWORD)
 SHOTS = os.environ.get("SPEAKR_E2E_SHOTS")
 
 LONG_TITLE, MEETING_TITLE = TITLES
@@ -1509,7 +1509,11 @@ def test_a_real_upload_goes_through_the_queue_of_the_instance(browser, desk):
             session.wait("async (id) => (await fetch(`/api/recordings/${id}`)).status === 404", recording_id)
             uploaded.clear()
         else:
-            assert record.get("error_message") == "Processing was canceled."
+            # The recording API has no error_message; the canceled card is
+            # stored in place of the transcript (src/services/job_cancel.py).
+            transcription = record.get("transcription") or ""
+            assert transcription.startswith("ERROR_JSON:"), transcription[:200]
+            assert json.loads(transcription[len("ERROR_JSON:"):]).get("y") == "canceled", transcription[:200]
             # The stored card of a canceled first transcription, in the recording view
             page.goto(f"{BASE}/recordings/{recording_id}")
             notice = page.locator(".error-display-container .notice").first

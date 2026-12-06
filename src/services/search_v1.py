@@ -133,11 +133,21 @@ def candidate_query(user, terms, fields, recording_ids=None, tag_id=None, folder
     if date_to:
         end, exclusive = _parse_date(date_to, end_of_day=True)
         query = query.filter(when < end if exclusive else when <= end)
-    columns = {'title': Recording.title, 'participants': Recording.participants, 'notes': Recording.notes,
+    from src.services.recording_state import user_notes_condition
+    columns = {'title': Recording.title, 'participants': Recording.participants,
                'summary': Recording.summary, 'transcript': Recording.transcription}
+
+    def contains(field, term):
+        if field == 'transcript':
+            return transcript_contains(columns[field], term)
+        if field == 'notes':
+            # The caller's own notes only: on a shared recording their
+            # personal notes, never the owner's notes column
+            return user_notes_condition(Recording, user.id, lambda column: text_contains(column, term))
+        return text_contains(columns[field], term)
+
     for term in terms:
-        query = query.filter(or_(*[transcript_contains(columns[f], term) if f == 'transcript'
-                                   else text_contains(columns[f], term) for f in fields]))
+        query = query.filter(or_(*[contains(f, term) for f in fields]))
     return query.order_by(when.desc(), Recording.id.desc()), when
 
 
@@ -201,13 +211,13 @@ def semantic_available():
 def semantic_search(user, query_text, limit=20, recording_ids=None, tag_id=None, date_from=None,
                     date_to=None, speaker=None, scope='own', **_ignored):
     from src.models import Recording
-    from src.services.embeddings import semantic_search_chunks
+    from src.services.embeddings import SearchResults, search_mode_of, semantic_search_chunks
     from src.services.recording_scope import scope_condition
     own = [rid for (rid,) in db.session.query(Recording.id).filter(scope_condition(user.id, scope))]
     if recording_ids:
         own = [rid for rid in own if rid in set(recording_ids)]
     if not own:
-        return []
+        return SearchResults()
     chunk_filters = {'recording_ids': own}
     if tag_id:
         chunk_filters['tag_ids'] = [tag_id]
@@ -236,4 +246,6 @@ def semantic_search(user, query_text, limit=20, recording_ids=None, tag_id=None,
         })
         if len(hits) >= limit:
             break
-    return hits
+    # A keyword fallback of semantic_search_chunks() is reported as such (#723).
+    search_mode, reason = search_mode_of(results)
+    return SearchResults(hits, search_mode=search_mode, reason=reason)
