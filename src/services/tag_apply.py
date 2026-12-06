@@ -162,6 +162,12 @@ def _merge_tag_default_participants(recording, tag):
     """
     if not tag.default_participants:
         return
+    # Writing participants is an edit of the recording. A personal tag only
+    # needs view access to be applied (tag_apply_error), so a user a recording
+    # is merely shared with must not change it this way: merge a personal tag
+    # only on its owner's own recording. A group tag already needs edit access.
+    if not tag.group_id and tag.user_id != recording.user_id:
+        return
     existing = [p.strip() for p in (recording.participants or '').split(',') if p.strip()]
     seen = {p.lower() for p in existing}
     for name in (n.strip() for n in tag.default_participants.split(',')):
@@ -169,9 +175,10 @@ def _merge_tag_default_participants(recording, tag):
             continue
         # Respect the Recording.participants String(500) column cap
         if len(', '.join(existing + [name])) > 500:
+            # Ids only: names are user content (DEBUG only, discussion #603)
             logger.warning(
-                f"Recording {recording.id}: skipping default participant '{name}' from "
-                f"tag '{tag.name}' (would exceed the 500-char participants limit)"
+                f"Recording {recording.id}: default participants of tag {tag.id} "
+                f"cut off at the 500-character participants limit"
             )
             break
         existing.append(name)

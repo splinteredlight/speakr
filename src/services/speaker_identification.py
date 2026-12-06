@@ -284,7 +284,7 @@ JSON Response:
     # Resolve bare first names to full names from participants / saved speakers
     for label, name in identified_map.items():
         identified_map[label] = _expand_to_full_name(name, participant_names, saved_names)
-    current_app.logger.info(f"[Auto-Identify] Full-name-resolved map: {identified_map}")
+    current_app.logger.debug(f"[Auto-Identify] Full-name-resolved map: {identified_map}")
 
     # Map back to original speaker labels
     final_speaker_map = {}

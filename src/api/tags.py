@@ -19,6 +19,24 @@ from src.models import Group, GroupMembership, Tag, User
 from src.utils.localization import api_error
 from src.utils.request_body import PROCESSING_FIELDS, clean_fields, id_fields_error, json_object_body
 
+
+# Fork: Tag.default_participants (names merged into a recording's participants
+# when the tag is applied). The column is String(500); SQLite does not enforce
+# the length, so it is enforced here.
+DEFAULT_PARTICIPANTS_MAX_LENGTH = 500
+
+
+def _clean_default_participants(value):
+    """A comma-separated list of names on one line, at most 500 characters, or None."""
+    if not isinstance(value, str):
+        return None
+    names = [' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', name).split()) for name in value.split(',')]
+    kept = []
+    for name in names:
+        if name and len(', '.join(kept + [name])) <= DEFAULT_PARTICIPANTS_MAX_LENGTH:
+            kept.append(name)
+    return ', '.join(kept) or None
+
 # Create blueprint
 tags_bp = Blueprint('tags', __name__)
 
@@ -278,7 +296,7 @@ def create_tag():
         default_hotwords=data.get('default_hotwords'),
         default_initial_prompt=data.get('default_initial_prompt'),
         default_transcription_model=data.get('default_transcription_model'),
-        default_participants=data.get('default_participants'),
+        default_participants=_clean_default_participants(data.get('default_participants')),
         protect_from_deletion=protect_from_deletion,
         retention_days=retention_days,
         auto_share_on_apply=data.get('auto_share_on_apply', True) if group_id else True,
@@ -404,7 +422,7 @@ def update_tag(tag_id):
     if 'default_transcription_model' in data:
         tag.default_transcription_model = data['default_transcription_model'] or None
     if 'default_participants' in data:
-        tag.default_participants = data['default_participants'] or None
+        tag.default_participants = _clean_default_participants(data['default_participants'])
 
     # Handle retention_days: -1 means protected from deletion
     if 'retention_days' in data:
